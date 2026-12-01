@@ -1,7 +1,10 @@
 from contextlib import suppress
+from pathlib import Path
 from urllib.parse import urlparse
 from uuid import uuid4
 import random
+import secrets
+import os
 import re
 import time
 import sys
@@ -24,6 +27,7 @@ Step = tuple[str, Callable[[], object]]
 
 TIMEOUT_MS = getattr(automation, "TIMEOUT_MS", 30_000)
 SLOW_MO_MS = getattr(automation, "SLOW_MO_MS", 50)
+CONFIRMATION_SCREENSHOT_DIR = Path(__file__).resolve().parent / "reports" / "screenshots"
 
 MIN_DELAY_MS = 800
 MAX_DELAY_MS = 2000
@@ -114,108 +118,18 @@ def check_automation_functions():
         )
 
 
-def complete_authorization(page, order, run_id=None):
-    """Verify authorization, submit once, and require explicit simulator success."""
+def extract_close_call(text, selected_plan):
+    match = re.search(r"Today you ordered\s+(.+?)\s+and your order ID is\s+([A-Za-z0-9-]+)\b", text, re.I)
+    if not match:
+        raise ValueError("Close Call confirmation or order ID is missing.")
+    plan, order_id = match.group(1).strip(), match.group(2)
+    if plan.casefold() != selected_plan.strip().casefold():
+        raise ValueError("Close Call plan does not match the selected plan.")
+    return order_id, plan
 
-    print("STEP 11: completing Authorization", flush=True)
 
-    # The installation workflow ends on Order Summary. Select the plan named in
-    # the saved order payload before opening Authorization. If this function is
-    # called on an Authorization page (for example, after a resumed browser
-    # session), the Order Summary transition has already happened.
-    place_order_candidates = []
-    for frame in page.frames:
-        buttons = frame.get_by_role(
-            "button", name="Place Order", exact=True
-        ).filter(visible=True)
-        count = buttons.count()
-        if count:
-            place_order_candidates.append((buttons, count))
-
-    place_order_count = sum(count for _, count in place_order_candidates)
-    if place_order_count:
-        customer_selected_plan = order.get("Plan")
-        if not isinstance(customer_selected_plan, str) or not customer_selected_plan.strip():
-            raise RuntimeError(
-                "Customer-selected plan is missing from the order payload field 'Plan'."
-            )
-        customer_selected_plan = customer_selected_plan.strip()
-
-        matching_checkboxes = []
-        for frame in page.frames:
-            checkboxes = frame.locator('input[type="checkbox"]')
-            for index in range(checkboxes.count()):
-                checkbox = checkboxes.nth(index)
-                if not checkbox.is_visible():
-                    continue
-                row_text = checkbox.evaluate(
-                    """(el, selectedPlan) => {
-                        let node = el;
-                        for (let i = 0; i < 10 && node; i++, node = node.parentElement) {
-                            const text = (node.innerText || node.textContent || '')
-                                .replace(/\\s+/g, ' ').trim();
-                            if (/ProviderXX/i.test(text)) {
-                                const lowerText = text.toLocaleLowerCase();
-                                const lowerPlan = selectedPlan.toLocaleLowerCase();
-                                let offset = lowerText.indexOf(lowerPlan);
-                                while (offset >= 0) {
-                                    const before = lowerText[offset - 1] || ' ';
-                                    const after = lowerText[offset + lowerPlan.length] || ' ';
-                                    if (!/[a-z0-9]/i.test(before) && !/[a-z0-9]/i.test(after)) {
-                                        return text;
-                                    }
-                                    offset = lowerText.indexOf(lowerPlan, offset + 1);
-                                }
-                                return '';
-                            }
-                        }
-                        return '';
-                    }""",
-                    customer_selected_plan,
-                )
-                if row_text:
-                    matching_checkboxes.append(checkbox)
-
-        if len(matching_checkboxes) != 1:
-            raise RuntimeError(
-                "Could not uniquely identify the customer's selected ProviderXX plan. "
-                f"Matches found: {len(matching_checkboxes)}."
-            )
-
-        plan_checkbox = matching_checkboxes[0]
-        if not plan_checkbox.is_checked():
-            plan_checkbox.check()
-        if not plan_checkbox.is_checked():
-            raise RuntimeError(
-                "Customer-selected plan checkbox verification failed."
-            )
-
-        print("PASS: Customer-selected plan checkbox verified.", flush=True)
-        if place_order_count != 1:
-            raise RuntimeError("Place Order button was not uniquely located.")
-        place_order_button = place_order_candidates[0][0]
-        if not place_order_button.is_enabled():
-            raise RuntimeError("Place Order button is disabled.")
-        place_order_button.click()
-
-        authorization_deadline = time.monotonic() + TIMEOUT_MS / 1000
-        authorization_page_found = False
-        while time.monotonic() < authorization_deadline:
-            for frame in page.frames:
-                if frame.get_by_role(
-                    "button", name=re.compile(r"^\s*Submit Order\s*$", re.I)
-                ).filter(visible=True).count():
-                    authorization_page_found = True
-                    break
-            if authorization_page_found:
-                break
-            page.wait_for_timeout(100)
-        if not authorization_page_found:
-            raise RuntimeError(
-                "Authorization stage was not detected after Place Order. "
-                "Verify simulator status before retrying."
-            )
-        print("PASS: Place Order clicked; Authorization stage detected.", flush=True)
+def read_authorization(page, order):
+    """Check the mandatory statement for the current customer and provider."""
 
     customer_name = " ".join(
         part.strip() for part in (order.get("First Name", ""), order.get("Last Name", ""))
@@ -224,9 +138,9 @@ def complete_authorization(page, order, run_id=None):
     if not customer_name:
         raise RuntimeError("Authorization customer name is unavailable.")
     statement = (
-        f"{customer_name}, do you authorize ProviderXX to process this order for the "
+        f"{customer_name}, do you authorize {order['Provider']} to process this order for the "
         "products and prices I have reviewed with you today, and agree to the "
-        "ProviderXX terms and conditions of service?"
+        f"{order['Provider']} terms and conditions of service?"
     )
     normalized_statement = " ".join(statement.split())
     read_checkbox = None
@@ -274,6 +188,9 @@ def complete_authorization(page, order, run_id=None):
 
     print("PASS: Authorization Read checkbox checked.", flush=True)
 
+def complete_authorization(page, order, run_id=None):
+    """Submit once after approval and verify the intermediate checkout summary."""
+    read_authorization(page, order)
     submit_candidates = []
     for frame in page.frames:
         locator = frame.get_by_role(
@@ -289,33 +206,136 @@ def complete_authorization(page, order, run_id=None):
         raise RuntimeError("Submit Order button is disabled.")
     submit_button.scroll_into_view_if_needed(timeout=TIMEOUT_MS)
 
+    pause_for_review("Review the authorization in Chromium, then press Enter to continue: ")
+    import os
+    if os.environ.get("ALLCONNECT_AUTHORIZED_DEMO") != "1":
+        raise RuntimeError("Final submission requires explicitly authorized demo mode.")
+
     automation.validate_order(order)
-    if urlparse(page.url).hostname != urlparse(automation.URL).hostname:
+    current_url = urlparse(page.url)
+    configured_url = urlparse(automation.URL)
+    if (current_url.scheme, current_url.netloc) != ("https", configured_url.netloc):
         raise RuntimeError("Order submission is restricted to the configured simulator.")
+    if run_id is None:
+        raise RuntimeError("Order submission requires a tracked run.")
     import database as db
     if run_id is not None:
-        db.set_submission_state(run_id, "attempting")
+        db.claim_submission_action(run_id, "not_attempted", "attempting")
     try:
         submit_button.click()
-        success = re.compile(
-            r"order (?:was )?(?:submitted|placed) successfully|"
-            r"thank you for your order|order confirmation",
-            re.I,
-        )
+        wait_for_order_summary(page, order)
+    except Exception:
+        db.set_submission_state(run_id, "ambiguous")
+        raise RuntimeError("Submission outcome is ambiguous; verify simulator status before retrying.") from None
+    print("PASS: CHECKOUT_COMPLETED", flush=True)
+
+
+def selected_summary_checkbox(page, order):
+    name = " ".join(str(order.get(k, "")).strip() for k in ("First Name", "Last Name")).strip()
+    values = [name, order.get("Provider"), order.get("Plan")]
+    if not all(isinstance(v, str) and v.strip() for v in values):
+        raise RuntimeError("Customer name, provider and selected plan are required.")
+    matches = []
+    for frame in page.frames:
+        boxes = frame.get_by_role("checkbox").filter(visible=True)
+        for index in range(boxes.count()):
+            box = boxes.nth(index)
+            if box.evaluate("""(el, values) => {
+                for (let node = el.parentElement; node && node !== document.body; node = node.parentElement) {
+                    if (node.querySelectorAll('input[type="checkbox"], [role="checkbox"]').length !== 1) break;
+                    const text = (node.innerText || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+                    const contains = value => {
+                        value = value.replace(/\\s+/g, ' ').trim().toLowerCase();
+                        let pos = text.indexOf(value);
+                        while (pos >= 0) {
+                            if (!/[a-z0-9]/i.test(text[pos-1] || ' ') &&
+                                !/[a-z0-9]/i.test(text[pos+value.length] || ' ')) return true;
+                            pos = text.indexOf(value, pos+1);
+                        }
+                        return false;
+                    };
+                    if (values.every(contains) && /\\bCHECKOUT_COMPLETED\\b/i.test(text)) return true;
+                }
+                return false;
+            }""", values):
+                matches.append(box)
+    if len(matches) != 1:
+        raise RuntimeError("Could not uniquely identify the customer's completed checkout row.")
+    return matches[0]
+
+
+def wait_for_order_summary(page, order):
+    deadline = time.monotonic() + TIMEOUT_MS / 1000
+    while time.monotonic() < deadline:
+        if any(frame.get_by_text(re.compile(r"^\s*Order Summary\s*$", re.I)).filter(visible=True).count()
+               for frame in page.frames):
+            try:
+                return selected_summary_checkbox(page, order)
+            except RuntimeError:
+                pass
+        page.wait_for_timeout(100)
+    raise TimeoutError("Order Summary with matching CHECKOUT_COMPLETED row was not observed.")
+
+
+def place_order_and_confirm(page, order, run_id):
+    import database as db
+    automation.validate_order(order)
+    if os.environ.get("ALLCONNECT_AUTHORIZED_DEMO") != "1":
+        raise RuntimeError("Final submission requires explicitly authorized demo mode.")
+    current, configured = urlparse(page.url), urlparse(automation.URL)
+    if (current.scheme, current.netloc) != ("https", configured.netloc):
+        raise RuntimeError("Order submission is restricted to the configured simulator.")
+    run = db.get_run(run_id)
+    if run['status'] != 'running' or run['submission_state'] != 'attempting':
+        raise RuntimeError("Placement requires this run's active checkout attempt; no retry is permitted.")
+    try:
+        checkbox = wait_for_order_summary(page, order)
+        checkbox.check()
+        if not checkbox.is_checked():
+            raise RuntimeError("Selected plan checkbox was not checked.")
+        print("PASS: Correct customer plan selected.", flush=True)
+        buttons = [frame.get_by_role("button", name="Place Order", exact=True).filter(visible=True)
+                   for frame in page.frames]
+        if sum(button.count() for button in buttons) != 1:
+            raise RuntimeError("Place Order button was not uniquely located.")
+        button = next(button for button in buttons if button.count())
+        if not button.is_enabled():
+            raise RuntimeError("Place Order button is disabled.")
+        checked_count = 0
+        for frame in page.frames:
+            boxes = frame.get_by_role('checkbox').filter(visible=True)
+            checked_count += sum(boxes.nth(i).is_checked() for i in range(boxes.count()))
+        if checked_count != 1:
+            raise RuntimeError('Unexpected additional checked orders; review the summary manually.')
+        # Persist a one-way lease before the click; a second call must fail closed.
+        db.claim_submission_action(run_id, "attempting", "placing")
+        button.click()
+        success = re.compile(r"Today you ordered\s+.+?\s+and your order ID is\s+\S+", re.I)
         deadline = time.monotonic() + TIMEOUT_MS / 1000
-        confirmed = False
+        confirmation = None
         while time.monotonic() < deadline:
             for frame in page.frames:
-                if frame.get_by_text(success).filter(visible=True).count():
-                    confirmed = True
+                matches = frame.get_by_text(success).filter(visible=True)
+                if matches.count() == 1:
+                    confirmation = matches.inner_text()
                     break
-            if confirmed:
+            if confirmation:
                 break
             page.wait_for_timeout(100)
-        if not confirmed:
-            raise TimeoutError("Simulator submission confirmation was not observed.")
+        if not confirmation:
+            raise TimeoutError("Close Call confirmation was not observed.")
+        if not any(frame.get_by_text(re.compile(r'^\s*Close Call\s*$', re.I)).filter(visible=True).count()
+                   for frame in page.frames):
+            raise RuntimeError('Close Call page was not identified.')
+        provider_order_id, plan = extract_close_call(confirmation, order["Plan"])
+        screenshot_dir = CONFIRMATION_SCREENSHOT_DIR
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        screenshot_path = screenshot_dir / f"close-call-{uuid4().hex}.png"
+        # Capture only the confirmation message, excluding adjacent customer panels.
+        masks = [frame.locator('input, textarea, [data-sensitive]') for frame in page.frames]
+        matches.screenshot(path=str(screenshot_path), mask=masks)
         if run_id is not None:
-            db.set_submission_state(run_id, "confirmed")
+            db.save_order_confirmation(run_id, provider_order_id, plan, str(screenshot_path))
     except Exception:
         if run_id is not None:
             try:
@@ -325,8 +345,10 @@ def complete_authorization(page, order, run_id=None):
         raise RuntimeError(
             "Submission outcome is ambiguous; verify simulator status before retrying."
         ) from None
-    print("PASS: Submit Order button clicked.", flush=True)
-    print("PASS: Simulator submission confirmed.", flush=True)
+    for message in ("Order placed successfully.", "Close Call page opened.", "Order ID retrieved.", "Screenshot saved.", "Database updated."):
+        print(f"PASS: {message}", flush=True)
+    print(f"ORDER COMPLETED SUCCESSFULLY\nPROVIDER ORDER ID: {provider_order_id}\nPlan: {plan}\nStatus: SUCCESS\nFinal Page: Close Call\nBrowser remains open.", flush=True)
+    print(f"Order ID: {provider_order_id} | Plan: {plan} | Screenshot: {screenshot_path} | Final status: confirmed", flush=True)
 
 
 
@@ -413,13 +435,15 @@ def build_steps(page, order, sensitive=None, payment_required=None, run_id=None)
             ),
         )
     )
+    steps.append(("Authorization and Submit Order", lambda: read_authorization(page, order)))
     steps.append(
         (
-            "Authorization and Submit Order",
+            "Submit Order",
             lambda: complete_authorization(page, order, run_id),
         )
     )
 
+    steps.append(("Place Order", lambda: place_order_and_confirm(page, order, run_id)))
     return steps
 
 
@@ -444,7 +468,7 @@ def print_error_location(error):
         current = current.tb_next
 
 
-def record_failure(run_id, stage, error, page=None):
+def record_failure(run_id, stage, error, page=None, order=None):
     cancelled = isinstance(error, KeyboardInterrupt)
     status = "cancelled" if cancelled else "failed"
 
@@ -470,6 +494,13 @@ def record_failure(run_id, stage, error, page=None):
     print(f"{status.upper()} during {stage}.")
     print(f"Error type: {type(error).__name__}")
     print(f"Run ID: {run_id}")
+
+    if order is not None:
+        try:
+            from run_json_scenarios import scenario_diagnostic
+            print(scenario_diagnostic(order, stage, error)["text"], flush=True)
+        except (OSError, ValueError, KeyError):
+            print("Scenario diagnostic reference unavailable.", flush=True)
 
     if isinstance(error, SensitiveDataError):
         # Messages from this controlled exception contain no customer values.
@@ -556,6 +587,129 @@ def _visible_text_exists(page, pattern):
     return False
 
 
+def detect_simulator_errors(page, order, stage):
+    """Read visible simulator alerts and validation errors across all frames."""
+    selectors = (
+        '[role="alert"]', '[role="dialog"]', '[aria-live="assertive"]',
+        '[aria-invalid="true"]', ':invalid',
+        '[class*="error" i]:visible', '[class*="warning" i]:visible',
+        '[class*="alert" i]:visible', '[class*="validation" i]:visible',
+        '[data-testid*="error" i]:visible', '[data-testid*="warning" i]:visible',
+    )
+    attempt = getattr(page, "_simulator_action_attempt", 0)
+    seen = getattr(page, "_simulator_reported", set())
+    found = list(getattr(page, "_simulator_dialog_messages", []))
+    page._simulator_dialog_messages = []
+    for frame in page.frames:
+        try:
+            for modal in frame.locator('.notice-overlay:visible .notice[role="alertdialog"]:visible').all():
+                text = " ".join((modal.locator("p").inner_text(timeout=500) or modal.inner_text(timeout=500)).split())
+                if text and text not in found:
+                    found.append(text)
+                    screenshot = capture_case_error(page, str(order.get("Test Case ID", "simulator")))
+                    page._simulator_screenshot = screenshot
+                    page._simulator_popup = True
+        except Exception:
+            pass
+        for selector in selectors:
+            try:
+                for item in frame.locator(selector).all():
+                    if item.is_visible():
+                        text = " ".join((item.inner_text(timeout=500) or "").split())
+                        if not text:
+                            text = (item.get_attribute("validationMessage") or "").strip()
+                        if text and text not in found:
+                            found.append(text)
+            except Exception:
+                continue
+        try:
+            modal_texts = frame.locator("body *").evaluate_all("els => els.filter(e => { const s=getComputedStyle(e), r=e.getBoundingClientRect(), t=e.innerText?.trim()||'', tag=e.tagName; const excluded=e.closest('nav,header,aside,footer,[role=navigation],[role=menu],[role=menubar],[role=toolbar],.navbar,.sidebar,.links-center'); return !excluded && !['NAV','HEADER','ASIDE','FOOTER'].includes(tag) && r.width>0 && r.height>0 && s.visibility==='visible' && s.display!=='none' && (tag==='DIALOG' || e.getAttribute('aria-modal')==='true' || (s.position==='fixed' && (parseInt(s.zIndex)||0)>=1000 && t.length>0 && t.length<2000)) && t && ![...e.children].some(c => c.innerText?.trim()===t); }).map(e => e.innerText.trim())")
+            for text in modal_texts:
+                text = " ".join(text.split())
+                if text and text not in found:
+                    found.append(text)
+                    page._simulator_popup = True
+        except Exception:
+            pass
+    if not found:
+        return []
+    unique = []
+    for message in found:
+        key = (stage, attempt, " ".join(message.split()))
+        if key not in seen:
+            seen.add(key)
+            unique.append(message)
+    page._simulator_reported = seen
+    found = unique
+    if not found:
+        return []
+    import run_json_scenarios as scenarios
+    refs = {s["test_case_id"]: s for s in scenarios._read_json(scenarios.REFERENCE_PATH)["scenarios"]}
+    case = str(order.get("Test Case ID", "")).upper()
+    scenario = refs.get(case, {})
+    expected_stage = scenario.get("checkpoint", "")
+    expected = scenario.get("expected_behavior", "")
+    combined = " ".join(found).casefold()
+    temporary = any(word in combined for word in ("temporarily unavailable", "service is unavailable", "try again", "maintenance"))
+    informational = any(word in combined for word in ("successfully", "information", "please note"))
+    blocking = not temporary and not informational and any(word in combined for word in ("declined", "not qualify", "not found", "unavailable", "past due", "invalid", "failed", "required", "unable", "expired", "could not verify", "couldn't verify", "cannot be verified", "identity verification"))
+    if blocking and not getattr(page, "_simulator_screenshot", None):
+        page._simulator_screenshot = capture_case_error(page, case or "unknown")
+    secure = bool(scenario.get("execution", {}).get("secure_input_required"))
+    safe = []
+    for message in found:
+        message = re.sub(r"\b\d{3}-?\d{2}-?\d{4}\b", "[masked]", message)
+        message = re.sub(r"\b(?:\d[ -]*?){13,19}\b", "[masked payment]", message)
+        for key in ("First Name", "Last Name", "Address 1", "Address 2", "City", "Zip", "Call ID"):
+            value = str(order.get(key, "")).strip()
+            if value and len(value) > 2:
+                message = re.sub(re.escape(value), "[masked customer data]", message, flags=re.I)
+        message = re.sub(r"(?i)(ssn|social security number|dob|date of birth)(\s*(?:is|:|=)?\s*)[\w/-]+", r"\1\2[masked secure input]", message)
+        safe.append(message)
+    is_popup = getattr(page, "_simulator_popup", False)
+    print("SIMULATOR POPUP DETECTED" if is_popup else "SIMULATOR ERROR DETECTED", flush=True)
+    page._simulator_popup = False
+    print(f"Test Case: {case or 'unknown'}\nStage: {stage}\nAttempt: {getattr(page, '_credit_attempt', 1)}\nClassification: {'TEMPORARY SERVICE ERROR' if temporary else 'INFORMATIONAL' if informational else 'BLOCKING ERROR' if blocking else 'WARNING'}", flush=True)
+    for message in safe:
+        print(message, flush=True)
+    if is_popup or blocking:
+        print(f"Screenshot: {getattr(page, '_simulator_screenshot', None) or '[capture failed; see screenshot diagnostic]'}", flush=True)
+    print(f"Expected stage: {expected_stage}\nExpected behaviour: {expected}", flush=True)
+    scenario_stage_match = bool(expected_stage) and any(part.casefold() in stage.casefold() for part in re.split(r"[/→,]", expected_stage))
+    expected_match = any(token in combined for token in re.findall(r"[a-z]{5,}", str(expected).casefold())[:5])
+    if scenario_stage_match and expected and not expected_match:
+        print("Scenario mismatch: actual simulator message does not match the expected scenario behaviour.", flush=True)
+    if getattr(page, "_run_id", None):
+        from run_events import hub
+        screenshot_ref = Path(page._simulator_screenshot).name if getattr(page, "_simulator_screenshot", None) else None
+        if screenshot_ref:
+            hub.register_screenshot(page._run_id, screenshot_ref)
+        hub.publish(page._run_id, {"type": "simulator_error", "case_id": case, "stage": stage,
+                                  "message": " | ".join(safe), "classification": "blocking" if blocking else "warning",
+                                  "screenshot_ref": screenshot_ref})
+    if temporary and case == "K5" and re.search(r"credit", stage, re.I):
+        print("Action: Controlled retry, if permitted.", flush=True)
+        page._simulator_retry_allowed = True
+        return safe
+    if blocking:
+        raise automation.BrowserWorkflowError("Simulator reported a blocking condition: " + " | ".join(safe))
+    return safe
+
+
+def register_simulator_dialog_handler(page):
+    """Capture native JavaScript dialogs before accepting or dismissing them."""
+    if getattr(page, "_simulator_dialog_handler_registered", False):
+        return
+    page._simulator_dialog_messages = []
+    def capture(dialog):
+        page._simulator_dialog_messages.append(dialog.message)
+        page._simulator_popup = True
+        print(f"SIMULATOR POPUP DETECTED\n{dialog.message}", flush=True)
+        dialog.accept() if dialog.type == "alert" else dialog.dismiss()
+    page.on("dialog", capture)
+    page._simulator_dialog_handler_registered = True
+
+
 def wait_for_session(page, run_id):
     """After manual login, start the simulator session and advance Greetings."""
     del run_id  # The session wait does not update run progress.
@@ -617,6 +771,23 @@ def wait_for_session(page, run_id):
     )
 
 
+def capture_case_error(page, case_id):
+    """Capture a pre-sensitive simulator checkpoint before the browser closes."""
+    if not re.fullmatch(r"[APICKTS][0-9]{1,2}", str(case_id)):
+        return None
+    try:
+        path = Path(__file__).resolve().parent / "reports" / f"{case_id}-error-{time.time_ns()}.png"
+        path.parent.mkdir(exist_ok=True)
+        page.screenshot(path=str(path), timeout=5000, mask=[
+            frame.locator("input, textarea, [contenteditable=true]") for frame in page.frames
+        ])
+        print(f"Screenshot: {path}", flush=True)
+        return str(path)
+    except Exception as error:
+        print(f"Screenshot unavailable: {type(error).__name__}", flush=True)
+        return None
+
+
 def run_backend_workflow(run_id, order, sensitive, payment_required):
     """Run Playwright in the authenticated API process with decrypted RAM data."""
     import database as db
@@ -636,7 +807,9 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
                 slow_mo=0 if "--fast" in sys.argv else SLOW_MO_MS,
             )
             page = browser.new_page(viewport={"width": 1600, "height": 1000})
+            page._run_id = run_id
             page.set_default_timeout(TIMEOUT_MS)
+            register_simulator_dialog_handler(page)
             expect.set_options(timeout=TIMEOUT_MS)
             page.goto(automation.URL, wait_until="domcontentloaded", timeout=60_000)
 
@@ -648,13 +821,21 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
                 raise ValueError("No automation steps were configured.")
             for index, (stage, action) in enumerate(steps, start=1):
                 db.update_run(run_id, "running", stage)
+                from run_events import hub
+                hub.publish(run_id, {"type": "progress", "status": "running", "stage": stage, "step": index, "total_steps": len(steps)})
                 print(f"STEP {index}/{len(steps)}: {stage}", flush=True)
                 action()
+                detect_simulator_errors(page, order, stage)
             db.update_run(run_id, "installation_completed", "order submitted")
+            from run_events import hub
+            confirmation = db.get_order_confirmation(run_id)
+            hub.publish(run_id, {"type": "status", "status": "installation_completed", "stage": "order submitted"})
+            if confirmation:
+                hub.publish(run_id, {"type": "order_confirmed", "provider_order_id": confirmation["provider_order_id"]})
 
             print(
                 "\nAutomation completed successfully.",
-                "\nAuthorization page is open for manual review.",
+                "\nClose Call page is open for manual review.",
                 "\nPress Enter in this API terminal when you want to close Chromium.",
                 flush=True,
             )
@@ -668,6 +849,13 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
             raise
 
     except BaseException as error:
+        if browser is not None:
+            try:
+                detect_simulator_errors(page, order, stage)
+            except automation.BrowserWorkflowError:
+                pass
+            except Exception:
+                pass
         cancelled = isinstance(error, (KeyboardInterrupt, SystemExit))
         status = "cancelled" if cancelled else "failed"
         failure_code = (
@@ -678,8 +866,8 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
         try:
             current = db.get_run(run_id)
             submission_state = current.get("submission_state", "not_attempted")
-            if submission_state in ("attempting", "ambiguous", "unknown"):
-                if submission_state == "attempting":
+            if submission_state in ("attempting", "placing", "ambiguous", "unknown"):
+                if submission_state in ("attempting", "placing"):
                     db.set_submission_state(run_id, "ambiguous")
                 db.update_run(
                     run_id, "running", "submission outcome ambiguous", "manual_recovery"
@@ -692,6 +880,8 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
                 status = "submitted"
             else:
                 db.update_run(run_id, status, stage, failure_code)
+            from run_events import hub
+            hub.publish(run_id, {"type": "status", "status": status, "stage": stage, "error_code": failure_code})
         except Exception as persist_error:
             print(
                 f"WORKFLOW ERROR run_id={run_id} type={type(error).__name__} "
@@ -708,6 +898,24 @@ def run_backend_workflow(run_id, order, sensitive, payment_required):
             f"detail={_safe_exception_detail(error, sensitive, order)}.",
             flush=True,
         )
+
+        case_id = order.get("Test Case ID", "")
+        if re.fullmatch(r"[APICKTS][0-9]{1,2}", str(case_id)):
+            print(f"Case: {case_id}", flush=True)
+            try:
+                from run_json_scenarios import scenario_diagnostic
+                print(scenario_diagnostic(order, stage, error)["text"], flush=True)
+            except (OSError, ValueError, KeyError):
+                print("Simulator scenario reference unavailable.", flush=True)
+            if stage in {
+                "filling Basic Information", "confirming matched address",
+                "qualifying New / Transfer", "checking provider availability",
+                "opening internet plans", "selecting internet offer",
+                "selecting checkout products", "setting Broadband Labels", "selecting equipment",
+            }:
+                capture_case_error(page, case_id)
+            else:
+                print("Screenshot unavailable at this checkpoint.", flush=True)
 
         # Print source locations without exposing sensitive values.
         print_error_location(error)
@@ -808,6 +1016,8 @@ def main():
             print("Stopping without collecting sensitive information.")
             raise SystemExit(1)
 
+        choice, order = create_fresh_test_order(choice, order, test_case_id)
+        print(f"Fresh Database Order ID: {choice}")
         payment_required = str(
             order.get("EZ Enroll", "")
         ).strip().lower() == "yes" or sample_payment_requested(order)
@@ -855,6 +1065,13 @@ def main():
         KeyboardInterrupt,
         EOFError,
     ) as error:
+        order_for_diagnostic = locals().get("order")
+        if order_for_diagnostic is not None:
+            try:
+                from run_json_scenarios import scenario_diagnostic
+                print(scenario_diagnostic(order_for_diagnostic, "CLI preflight", error)["text"], flush=True)
+            except (OSError, ValueError, KeyError):
+                print("Scenario diagnostic reference unavailable.", flush=True)
         raise SystemExit(str(error) or "Cancelled.") from None
     finally:
         if "payload" in locals():
@@ -875,13 +1092,55 @@ def _finish_input_run(run_id, *, cancelled):
         )
 
 
-TEST_CASE_CATEGORY_ORDER = ("A", "P", "I", "C", "K", "T", "S")
+TEST_CASE_CATEGORY_ORDER = ("M", "A", "P", "I", "C", "K", "T", "S")
+
+
+def create_fresh_test_order(source_id, order, test_case_id, *, reader=None):
+    if reader is None:
+        reader = input
+    if os.environ.get("ALLCONNECT_AUTHORIZED_DEMO") != "1":
+        raise ValueError("Fresh orders require ALLCONNECT_AUTHORIZED_DEMO=1.")
+    if automation.URL != "https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/":
+        raise ValueError("Fresh orders are restricted to the authorized simulator.")
+    related = set()
+    for key in api_client.list_order_ids():
+        item = api_client.load_order(key)
+        if item.get("Test Case ID", "").upper() == test_case_id.upper():
+            related.add(str(key))
+    verified = {}
+    for run in api_client.list_runs():
+        if str(run.get("order_id")) not in related:
+            continue
+        if run.get("status") == "running":
+            raise ValueError("A test case run is active; resolve it before retesting.")
+        state = run.get("submission_state")
+        unresolved = state not in ("not_attempted", "not_submitted", "confirmed") or (
+            run.get("status") == "installation_completed" and state == "not_attempted"
+            and not run.get("final_order_submitted"))
+        if unresolved:
+            run_id = run["id"]
+            print(f"Verify simulator outcome for run {run_id}, order {run['order_id']}.")
+            outcome = reader("After checking the simulator, type submitted or not_submitted (blank cancels): ").strip()
+            if outcome not in ("submitted", "not_submitted"):
+                raise ValueError("Simulator outcome was not verified; retest cancelled.")
+            verified[run_id] = outcome
+    key = "demo_" + str(uuid4()).replace("-", "")
+    existing_calls = {str(api_client.load_order(k).get("Call ID", "")) for k in api_client.list_order_ids()}
+    while True:
+        call_id = f"{secrets.randbelow(10**10):010d}"
+        if call_id not in existing_calls:
+            break
+    fresh = dict(order, **{"Customer ID": key, "Call ID": call_id})
+    api_client.create_demo_order(key, fresh, str(source_id), verified)
+    return key, fresh
 
 
 def load_test_case_choices():
     """Read Test Case IDs from every order payload through the authenticated API."""
     choices = []
     for order_id in api_client.list_order_ids():
+        if not str(order_id).isdigit() or not 1 <= int(order_id) <= 66:
+            continue
         order = api_client.load_order(order_id)
         test_case_id = order.get("Test Case ID")
         if isinstance(test_case_id, str) and test_case_id.strip():

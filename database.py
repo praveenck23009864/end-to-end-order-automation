@@ -68,6 +68,17 @@ def init_db():
             heartbeat_at TEXT NOT NULL,
             active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))
         );
+        CREATE TABLE IF NOT EXISTS order_confirmations (
+            run_id TEXT PRIMARY KEY REFERENCES runs(id),
+            provider_order_id TEXT NOT NULL,
+            plan TEXT NOT NULL,
+            screenshot_path TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS demo_order_sources (
+            order_id TEXT PRIMARY KEY REFERENCES orders(id),
+            source_id TEXT NOT NULL REFERENCES orders(id),
+            verified_runs TEXT NOT NULL
+        );
         ''')
         # Safe additive migration for databases created before submission tracking.
         columns = {row['name'] for row in con.execute('PRAGMA table_info(runs)')}
@@ -102,6 +113,45 @@ def import_orders(orders, update=False):
                             (key, json.dumps(payload), stamp, stamp))
                 added += 1
     return {'added': added, 'updated': updated, 'skipped': skipped}
+
+def _check_demo_history(con, source_id, verified):
+    rows = con.execute('''SELECT r.* FROM runs r WHERE r.order_id=? OR r.order_id IN
+        (SELECT order_id FROM demo_order_sources WHERE source_id=?)''', (source_id, source_id)).fetchall()
+    for row in rows:
+        if row['status'] == 'running':
+            raise Conflict('An active run exists for this test case. Stop and resolve it before retesting.')
+        state = row['submission_state']
+        unresolved = (state not in ('not_attempted', 'not_submitted', 'confirmed') or
+                      (row['status'] == 'installation_completed' and state == 'not_attempted'
+                       and not row['final_order_submitted']))
+        if unresolved and row['id'] not in verified:
+            raise Conflict('A previous submission outcome is unresolved. Verify the simulator outcome before retesting.')
+
+def create_demo_order(key, payload, source_id, verified):
+    if os.environ.get('ALLCONNECT_AUTHORIZED_DEMO') != '1':
+        raise Conflict('Fresh orders require explicitly authorized demo mode in the API process.')
+    if not isinstance(verified, dict) or any(v not in ('submitted', 'not_submitted') for v in verified.values()):
+        raise ValueError('Provide verified simulator outcomes.')
+    assert_non_sensitive_order(payload, key)
+    with connection() as con:
+        con.execute('BEGIN IMMEDIATE')
+        source = con.execute('SELECT payload FROM orders WHERE id=?', (source_id,)).fetchone()
+        if not source or not str(source_id).isdigit() or not 1 <= int(source_id) <= 66:
+            raise Conflict('Fresh orders require an original test case.')
+        original = json.loads(source['payload'])
+        expected = dict(original, **{'Customer ID': key, 'Call ID': payload.get('Call ID')})
+        if payload != expected:
+            raise Conflict('Fresh order must preserve the original test case payload.')
+        call_id = payload.get('Call ID')
+        if not isinstance(call_id, str) or len(call_id) != 10 or not call_id.isascii() or not call_id.isdigit():
+            raise ValueError('Call ID must contain 10 digits.')
+        for row in con.execute('SELECT payload FROM orders'):
+            if json.loads(row['payload']).get('Call ID') == call_id:
+                raise Conflict('Call ID already exists.')
+        _check_demo_history(con, source_id, verified)
+        stamp = now()
+        con.execute('INSERT INTO orders VALUES (?,?,?,?)', (key, json.dumps(payload), stamp, stamp))
+        con.execute('INSERT INTO demo_order_sources VALUES (?,?,?)', (key, source_id, json.dumps(verified)))
 
 def get_order(key):
     with connection() as con:
@@ -139,15 +189,31 @@ def start_run(key, run_id):
         if order is None:
             raise Missing('Order not found.')
         assert_non_sensitive_order(json.loads(order['payload']), key)
+        demo = con.execute('SELECT * FROM demo_order_sources WHERE order_id=?', (key,)).fetchone()
+        if demo:
+            if os.environ.get('ALLCONNECT_AUTHORIZED_DEMO') != '1':
+                raise Conflict('Fresh orders require explicitly authorized demo mode in the API process.')
+            _check_demo_history(con, demo['source_id'], json.loads(demo['verified_runs']))
+        elif con.execute('SELECT 1 FROM demo_order_sources WHERE source_id=? LIMIT 1', (key,)).fetchone():
+            _check_demo_history(con, key, {})
         if con.execute("SELECT id FROM runs WHERE order_id=? AND status='running'", (key,)).fetchone():
             raise Conflict('An active run already exists. Check GET /runs before retrying.')
         if con.execute(
-            '''SELECT id FROM runs WHERE order_id=?
-               AND (final_order_submitted=1 OR status='installation_completed'
-                    OR submission_state IN ('attempting','ambiguous','unknown')) LIMIT 1''',
+            '''SELECT 1 FROM runs WHERE order_id=?
+               AND (final_order_submitted=1 OR submission_state='confirmed') LIMIT 1''',
             (key,),
         ).fetchone():
             raise Conflict('This order has a confirmed submission and cannot be run again.')
+        if con.execute(
+            '''SELECT 1 FROM runs WHERE order_id=?
+               AND (submission_state IN ('attempting','ambiguous','unknown')
+                    OR submission_state IS NULL
+                    OR submission_state NOT IN ('not_attempted','not_submitted','confirmed')
+                    OR (status='installation_completed' AND submission_state='not_attempted'))
+               LIMIT 1''',
+            (key,),
+        ).fetchone():
+            raise Conflict('A previous submission outcome is unresolved. Verify the simulator outcome before retesting; do not automatically retry.')
         stamp = now()
         con.execute('''INSERT INTO runs (
             id,order_id,status,stage,error_code,started_at,updated_at,finished_at,
@@ -158,8 +224,18 @@ def start_run(key, run_id):
         row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
     return public_run(row)
 
+def claim_submission_action(run_id, expected, state):
+    """Atomically claim a non-repeatable browser action before clicking."""
+    if (expected, state) not in {('not_attempted', 'attempting'), ('attempting', 'placing')}:
+        raise ValueError('Invalid submission action.')
+    with connection() as con:
+        changed = con.execute("UPDATE runs SET submission_state=? WHERE id=? AND status='running' AND submission_state=?",
+                              (state, run_id, expected))
+        if changed.rowcount != 1:
+            raise Conflict('Submission action already attempted or unresolved; verify simulator status before retrying.')
+
 def set_submission_state(run_id, state):
-    allowed = {'not_attempted', 'attempting', 'ambiguous', 'confirmed', 'not_submitted', 'unknown'}
+    allowed = {'not_attempted', 'attempting', 'placing', 'ambiguous', 'confirmed', 'not_submitted', 'unknown'}
     if state not in allowed:
         raise ValueError('Invalid submission state.')
     with connection() as con:
@@ -172,7 +248,8 @@ def set_submission_state(run_id, state):
             return public_run(row)
         transitions = {
             'not_attempted': {'attempting'},
-            'attempting': {'confirmed', 'ambiguous', 'unknown'},
+            'attempting': {'placing', 'confirmed', 'ambiguous', 'unknown'},
+            'placing': {'confirmed', 'ambiguous', 'unknown'},
             'ambiguous': {'confirmed', 'not_submitted', 'unknown'},
             'confirmed': set(),
             'not_submitted': set(),
@@ -186,6 +263,28 @@ def set_submission_state(run_id, state):
         )
         row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
     return public_run(row)
+
+def save_order_confirmation(run_id, provider_order_id, plan, screenshot_path):
+    if not all(isinstance(value, str) and value.strip() for value in (provider_order_id, plan, screenshot_path)):
+        raise ValueError('Confirmation fields must be nonempty strings.')
+    with connection() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        if row is None:
+            raise Missing('Run not found.')
+        snapshot = json.loads(row['order_snapshot'])
+        if row['status'] != 'running' or row['submission_state'] not in ('attempting', 'placing'):
+            raise Conflict('Confirmation requires an active submission attempt.')
+        if snapshot.get('Plan', '').strip().casefold() != plan.strip().casefold():
+            raise Conflict('Confirmed plan does not match the order.')
+        con.execute('INSERT INTO order_confirmations VALUES (?,?,?,?)',
+                    (run_id, provider_order_id, plan, screenshot_path))
+        con.execute("UPDATE runs SET submission_state='confirmed', final_order_submitted=1 WHERE id=?", (run_id,))
+
+def get_order_confirmation(run_id):
+    with connection() as con:
+        row = con.execute('SELECT provider_order_id, plan FROM order_confirmations WHERE run_id=?', (run_id,)).fetchone()
+    return dict(row) if row else None
 
 def resolve_ambiguous_submission(run_id, *, submitted):
     """Resolve only after manual simulator verification; never retries submission."""

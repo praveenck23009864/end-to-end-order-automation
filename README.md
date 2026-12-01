@@ -76,6 +76,25 @@ Non-local API communication must use HTTPS. The client rejects non-HTTPS
 non-loopback URLs. Keep debug logging, screenshots, traces, video, and HAR
 recording disabled during sensitive entry. Do not add request-body logging.
 
+## Live run events and optional webhooks
+
+Authenticated clients can follow a run over `ws://127.0.0.1:8000/ws/runs/{run_id}`
+using the API bearer token as the `token` query parameter (or an Authorization
+header from clients that support it). Events include stage progress, sanitized
+simulator errors, execution status and confirmed provider order IDs. Reconnect
+with the same run ID to receive a current status snapshot followed by live events.
+Screenshot references are filenames only; retrieve a reference through the
+authenticated `/runs/{run_id}/screenshots/{filename}` route. Screenshots remain
+local and are not included in WebSocket messages.
+
+Webhooks are disabled unless both `ALLCONNECT_WEBHOOK_URL` and
+`ALLCONNECT_WEBHOOK_SECRET` are configured. Use an approved public HTTPS endpoint
+and a high-entropy secret. Notifications contain only event ID, event type, run
+ID, status and confirmed provider order ID. Requests carry an
+`X-Allconnect-Signature: sha256=...` HMAC-SHA256 signature, use a four-second
+timeout and at most three delivery attempts. Webhook failures do not affect the
+workflow or retry order submission.
+
 ## Stale run recovery
 
 Workers register a non-sensitive process ID and heartbeat in `run_workers`.
@@ -119,3 +138,82 @@ Run the tests with the project Python environment:
 
 Tests use synthetic identity and payment values and mocked/local browser pages;
 they do not submit a real order.
+
+## Scenario fixture validation and database synchronization
+
+The primary order fixture is `providerxx_61_sample_order_payloads.json`. The
+acceptance reference is `provider_xx_61_test_scenarios.json`. Validate and
+preview the scenarios without opening a browser:
+
+```powershell
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --all --dry-run
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --case A1 --dry-run
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --category A --dry-run
+```
+
+The runner checks the 61 unique IDs, string Call IDs, sensitive-field exclusion,
+scenario metadata, ZIP triggers, required sample fields, and A2's intentionally
+empty apartment unit. The current interactive API runner has a manual-review
+browser pause and does not return machine-readable per-scenario simulator
+assertions to an orchestrator. Therefore `--execute` currently records BLOCKED
+and does not open a browser or collect secure input. Do not treat a dry run as a
+simulator result. Actual execution requires an available operator secure-input
+session and an assertion-capable integration with the configured simulator.
+
+Preview database synchronization before applying any change:
+
+```powershell
+.\.venv\Scripts\python.exe .\sync_test_scenarios_to_db.py --dry-run
+.\.venv\Scripts\python.exe .\fill_scenario_db.py
+```
+
+`sync_test_scenarios_to_db.py` synchronizes descriptive metadata while
+preserving M1-M5 and skipping orders with active worker leases, active runs or
+unresolved/confirmed submission outcomes. `fill_scenario_db.py` previews and
+synchronizes the fixture-defined synthetic order fields from the primary JSON,
+preserving order IDs and intentional empty values. The current database
+has legacy sensitive-key content on K7-K21; those records are skipped. Do not
+apply a fill to those records or restore legacy encrypted values. For an
+approved eligible update, stop the API/workers, review the dry-run output, then
+use `--apply` with `fill_scenario_db.py`; it makes a SQLite backup before the
+write. `database.DB_PATH` pins the API to the project's absolute
+`allconnect_demo.db` path; inherited `ALLCONNECT_DB` values are ignored.
+
+## JSON scenario selection
+
+`safe_example_config.json` documents local simulator-only defaults without
+credentials; the application continues to use its existing constants and DPAPI
+credential store.
+
+The implemented selection commands are:
+
+```powershell
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --case A1 --dry-run
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --category A --dry-run
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --all --dry-run
+```
+
+To record a requested execution, use `--execute`; until the secure interactive
+runner can return observed assertions, this safely records BLOCKED without
+opening the browser:
+
+```powershell
+.\.venv\Scripts\python.exe .\run_json_scenarios.py --all --execute
+```
+
+Reports are written under `reports/`: `baseline_results.json`,
+`final_results.json`, `scenario_test_report.csv`, `scenario_test_report.md`,
+and `scenario_test_report.html`. They separate actual simulator results from
+mock-based results and never include secure runtime input.
+
+## Safe recovery and regression checks
+
+Start the authenticated API with the command in Local setup before using the
+existing CLI. In another terminal, use `run_from_api.py`; select a case by its
+Test Case ID and enter identity/payment data only through its masked secure
+prompts. The ordinary workflow stops at manual review. Do not use a timeout,
+browser closure, or expired heartbeat as proof that an order was not submitted.
+Before recovery, check persisted simulator confirmation, confirm the worker
+and browser are stopped, then run `recover_stale_runs.py`. Choose `unknown` if
+the outcome cannot be verified; the run remains blocked. Never retry an
+ambiguous submission.

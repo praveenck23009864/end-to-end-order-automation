@@ -4,13 +4,15 @@ import os
 import re
 import secrets
 import threading
+from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field, StrictBool
 
 import database as db
@@ -20,6 +22,7 @@ from sensitive_data import (
 )
 from jwe_crypto import JWEError, MAX_JWE_BYTES, decrypt_sensitive_submission, public_key_document
 from sensitive_schemas import SensitivePayloadError
+from run_events import hub as run_event_hub
 
 bearer = HTTPBearer(auto_error=False)
 _ACTIVE_WORKER_RUNS = set()
@@ -57,14 +60,14 @@ def _safe_worker_detail(error, payload=None, order=None):
 
 
 def authorize(
-    request: Request,
+    request: HTTPConnection,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ):
+    supplied = credentials.credentials if credentials is not None else (
+        request.query_params.get("token", "") if request.scope.get("type") == "websocket" else ""
+    )
     if (
-        credentials is None
-        or not secrets.compare_digest(
-            credentials.credentials.encode("utf-8"), request.app.state.api_token.encode("ascii")
-        )
+        not secrets.compare_digest(supplied.encode("utf-8"), request.app.state.api_token.encode("ascii"))
     ):
         raise HTTPException(401, "Authentication required.")
 
@@ -136,6 +139,8 @@ async def invalid_request(request, error):
 class NewOrder(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     data: dict
+    source_id: str | None = None
+    verified_runs: dict[str, Literal['submitted', 'not_submitted']] | None = None
 
 
 class StartRun(BaseModel):
@@ -184,6 +189,12 @@ def create_order(order: NewOrder):
         validate_order(order.data)
     except ValueError:
         raise HTTPException(422, "Invalid non-sensitive order fields.") from None
+    if order.source_id is not None:
+        from new import URL
+        if URL != 'https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/':
+            raise db.Conflict('Fresh orders are restricted to the authorized simulator.')
+        db.create_demo_order(order.id, order.data, order.source_id, order.verified_runs or {})
+        return {"id": order.id}
     result = db.import_orders({order.id: order.data})
     if result["skipped"]:
         raise HTTPException(409, "Order ID already exists.")
@@ -229,11 +240,20 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
         from run_from_api import run_backend_workflow
 
         run_backend_workflow(run_id, order, payload, payment_required)
+        final = db.get_run(run_id)
+        from run_events import hub
+        from webhook_delivery import send_run_event
+        completion = db.get_order_confirmation(run_id)
+        kind = "run.completed" if final["status"] == "installation_completed" else "run.failed" if final["status"] == "failed" else None
+        if kind:
+            hub.publish(run_id, {"type": "status", "status": final["status"], "stage": final["stage"]})
+            threading.Thread(target=send_run_event, args=(kind, run_id, final["status"],
+                completion.get("provider_order_id") if completion else None), daemon=True).start()
     except BaseException as error:
         try:
             current = db.get_run(run_id)
-            if current.get("submission_state") in ("attempting", "ambiguous", "unknown"):
-                if current.get("submission_state") == "attempting":
+            if current.get("submission_state") in ("attempting", "placing", "ambiguous", "unknown"):
+                if current.get("submission_state") in ("attempting", "placing"):
                     db.set_submission_state(run_id, "ambiguous")
                 db.update_run(
                     run_id, "running", "submission outcome ambiguous", "manual_recovery"
@@ -355,6 +375,24 @@ def run(run_id: str):
     return record
 
 
+@app.get("/runs/{run_id}/screenshots/{filename}")
+def run_screenshot(run_id: str, filename: str):
+    db.get_run(run_id)
+    if Path(filename).name != filename or not re.fullmatch(r"(?:[APICKTS][0-9]{1,2}-error-\d+|close-call-[0-9a-f]+)\.png", filename):
+        raise HTTPException(404, "Screenshot not found.")
+    from run_events import hub
+    confirmation = db.get_order_confirmation(run_id)
+    if not hub.owns_screenshot(run_id, filename) and not confirmation:
+        raise HTTPException(404, "Screenshot not found.")
+    root = Path(__file__).resolve().parent / "reports"
+    candidate = (root / filename).resolve()
+    if not candidate.is_file() and filename.startswith("close-call-"):
+        candidate = (root / "screenshots" / filename).resolve()
+    if candidate.parent not in (root, root / "screenshots") or not candidate.is_file():
+        raise HTTPException(404, "Screenshot not found.")
+    return FileResponse(candidate, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 @app.post("/runs/{run_id}/recovery")
 def recover_run(run_id: str, body: RunRecovery):
     return db.recover_stale_run(
@@ -369,4 +407,31 @@ def recover_run(run_id: str, body: RunRecovery):
 def progress(run_id: str, body: Progress):
     if body.stage not in SAFE_STAGES:
         raise HTTPException(422, "Use a predefined workflow stage.")
-    return db.update_run(run_id, body.status, body.stage, body.error_code)
+    result = db.update_run(run_id, body.status, body.stage, body.error_code)
+    run_event_hub.publish(run_id, {"type": "status", "status": result["status"], "stage": result["stage"]})
+    return result
+
+
+@app.websocket("/ws/runs/{run_id}")
+async def run_events(websocket: WebSocket, run_id: str, token: str = ""):
+    supplied = websocket.headers.get("authorization", "")
+    if supplied.lower().startswith("bearer "):
+        token = supplied[7:].strip()
+    try:
+        current = db.get_run(run_id)
+    except db.Missing:
+        await websocket.close(code=4404)
+        return
+    await websocket.accept()
+    queue = __import__("asyncio").Queue(maxsize=100)
+    import asyncio
+    loop = asyncio.get_running_loop()
+    run_event_hub.subscribe(run_id, loop, queue)
+    try:
+        await websocket.send_json({"type": "snapshot", "status": current["status"], "stage": current["stage"]})
+        while True:
+            await websocket.send_json(await queue.get())
+    except WebSocketDisconnect:
+        pass
+    finally:
+        run_event_hub.unsubscribe(run_id, loop, queue)

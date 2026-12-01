@@ -30,6 +30,24 @@ class BrowserWorkflowError(RuntimeError):
     """Safe browser interaction or workflow validation failure."""
 
 
+def _write_popup_dom_diagnostic(page):
+    """Save sanitized metadata and markup for visible popup candidates only."""
+    records = []
+    for frame_index, frame in enumerate(page.frames):
+        try:
+            candidates = frame.locator("body *").evaluate_all("els => { const visible=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility==='visible'}; const buttons=els.filter(e=>visible(e)&&/^(ok|close|continue)$/i.test((e.innerText||e.value||'').trim())); const picked=new Set(); for(const b of buttons){let p=b;for(let i=0;p&&i<5;i++,p=p.parentElement){if(picked.has(p))continue;const t=(p.innerText||'').trim();if(t.length>1800)continue;if(p.matches('nav,header,aside,[role=navigation],[role=menu],[role=toolbar]'))break;picked.add(p);}} return [...picked].map(e=>{const clone=e.cloneNode(true);clone.querySelectorAll('input,textarea,select,[contenteditable=true]').forEach(x=>{x.removeAttribute('value');x.textContent='[redacted]'});clone.querySelectorAll('script,style').forEach(x=>x.remove());return {tag:e.tagName,id:e.id||'',className:typeof e.className==='string'?e.className:'',role:e.getAttribute('role')||'',visible:visible(e),text:(e.innerText||'').trim().slice(0,1800),html:clone.outerHTML.slice(0,5000)}}); }")
+            for candidate in candidates:
+                candidate["frame_index"] = frame_index
+                candidate["frame_name"] = frame.name[:100]
+                records.append(candidate)
+        except Exception:
+            continue
+    target = BASE_DIR / "reports" / "popup_dom_debug.json"
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(json.dumps({"candidates": records}, indent=2), encoding="utf-8")
+    print(f"Popup DOM diagnostic: {target}", flush=True)
+
+
 URL = "https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/"
 BASE_DIR = Path(__file__).resolve().parent
 USE_EXTERNAL_ORDERS = True
@@ -107,6 +125,9 @@ def validate_order(order, *, allow_plaintext=False):
     else:
         raise SensitiveDataError("Encrypt the customer data before running automation.")
     errors = []
+    call_id = order.get("Call ID")
+    if not isinstance(call_id, str) or not re.fullmatch(r"[0-9]{10}", call_id):
+        errors.append("Call ID: provide exactly 10 digits as a string.")
     required = set(BASIC_FIELDS) | {
         "Provider",
         "Provider ID",
@@ -231,6 +252,27 @@ def validate_order(order, *, allow_plaintext=False):
         errors.append(
             "SSN: provide the simulator test fixture in nine-digit or dashed format."
         )
+    if errors and not allow_plaintext:
+        import os
+        if (os.environ.get('ALLCONNECT_AUTHORIZED_DEMO') == '1'
+                and URL == 'https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/'):
+            reference = json.loads((BASE_DIR / 'provider_xx_61_test_scenarios_filled.json').read_text(encoding='utf-8-sig'))
+            scenario = next((s for s in reference['scenarios']
+                             if s['test_case_id'] == order.get('Test Case ID')), None)
+            if scenario:
+                fixture = scenario['order_payload']
+                # Only the documented missing-unit test may omit this field.
+                # Match the reference payload to prevent relabeling ordinary orders.
+                exceptions = {
+                    'A2': ('Unit Number', '', 'Unit Number: required for an apartment.'),
+                    'C4': ('Account Holder Verified', False, 'Account Holder Verified: confirmation is required.'),
+                    'C5': ('Account Holder Verified', False, 'Account Holder Verified: confirmation is required.'),
+                }
+                exception = exceptions.get(scenario['test_case_id'])
+                if (exception and fixture.get(exception[0]) == exception[1]
+                        and all(order.get(k) == v for k, v in fixture.items()
+                                if k not in {'Customer ID', 'Call ID', 'Lead ID'})):
+                    errors = [e for e in errors if e != exception[2]]
     if errors:
         raise ValueError(
             "Fix the selected customer data:\n- " + "\n- ".join(dict.fromkeys(errors))
@@ -312,7 +354,7 @@ def human_fill(field, value: str) -> None:
         field.press_sequentially(character)
 
 
-def fill_basic_information(page, order):
+def fill_basic_information(page, order, *, expect_advance=True):
     zip_search = page.locator("#ssZipCode:visible")
     expect(zip_search).to_be_editable(timeout=30_000)
     human_fill(zip_search, order["Zip"])
@@ -330,10 +372,11 @@ def fill_basic_information(page, order):
         else:
             human_fill(field, value)
 
-    if order.get("Lead ID", "").strip():
+    call_id = order["Call ID"]
+    if call_id:
         lead = page.locator("#rvCallID")
-        human_fill(lead, order["Lead ID"])
-        expect(lead).to_have_value(order["Lead ID"])
+        human_fill(lead, call_id)
+        expect(lead).to_have_value(call_id)
 
     if order["Moving?"] == "Yes":
         move_date = date.fromisoformat(order["Move Date"]).isoformat()
@@ -354,6 +397,8 @@ def fill_basic_information(page, order):
     for label in BASIC_FIELDS:
         expect(control(page, label)).to_have_value(order[label])
     forward_button(page).click()
+    if not expect_advance:
+        return
     expect(zip_search).to_be_hidden(timeout=30_000)
     print("PASS: Basic Information completed.")
 
@@ -389,11 +434,11 @@ def detect_a1_address_not_found(page):
                 dialog_text = frame.locator("body").inner_text(timeout=2000)
 
                 if re.search(r"Address Not Matched", dialog_text, re.IGNORECASE):
-                    suggestions = frame.locator("button").filter(
-                        has_text=re.compile(r"\b99901\b", re.IGNORECASE)
+                    suggestions = frame.get_by_role("button",
+                        name=re.compile(r"\b99901\b", re.IGNORECASE)
                     )
 
-                    if suggestions.count() >= 1:
+                    if suggestions.filter(visible=True).count() >= 1:
                         print(
                             "EXPECTED RESULT: "
                             "Address not found; suggestions displayed",
@@ -513,6 +558,10 @@ def check_provider_availability(page, order):
     )
     print(f"PASS: {order['Provider']} is Available.")
 
+    open_internet_catalog(page)
+
+
+def open_internet_catalog(page):
     internet = (
         page.locator("nav a")
         .filter(has=page.locator('img[alt="Internet"]'))
@@ -527,7 +576,7 @@ def check_provider_availability(page, order):
     print("Internet plans page opened.")
 
 
-def select_internet_offer(page, order):
+def select_internet_offer(page, order, *, before_checkout=None):
     title = page.locator(".productTitle").filter(has_text=exact_text(order["Plan"]))
 
     card = page.locator(".syncbdlmain").filter(has=title).filter(visible=True)
@@ -557,6 +606,8 @@ def select_internet_offer(page, order):
     ).filter(visible=True)
 
     expect(checkout).to_be_enabled(timeout=15_000)
+    if before_checkout:
+        before_checkout()
     checkout.click()
 
     expect(page.locator("#checkoutContent")).to_be_visible(timeout=30_000)
@@ -1117,6 +1168,8 @@ def complete_installation(page, order, *, advance=True, sensitive=None):
             )
             expect(credit_button).to_be_enabled()
             credit_button.click()
+            import run_from_api as workflow
+            workflow.register_simulator_dialog_handler(page)
 
         except (Error, AssertionError, ValueError):
             raise SensitiveDataError(
@@ -1131,24 +1184,32 @@ def complete_installation(page, order, *, advance=True, sensitive=None):
             dob_value = None
             dob_value = None
 
-        status_heading = checkout.get_by_text(
-            "ORDER QUALIFICATION STATUS",
-            exact=True,
-        )
-        expect(status_heading).to_be_visible(timeout=60_000)
+        status_heading = checkout.get_by_text("ORDER QUALIFICATION STATUS", exact=True)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            import run_from_api as workflow
+            workflow.detect_simulator_errors(page, order, "Credit Check")
+            try:
+                if status_heading.is_visible(timeout=250):
+                    break
+            except Error:
+                pass
+            page.wait_for_timeout(150)
+        else:
+            workflow.detect_simulator_errors(page, order, "Credit Check")
+            _write_popup_dom_diagnostic(page)
+            raise BrowserWorkflowError("Credit check timed out without a simulator response.")
 
         status = status_heading.locator(
             'xpath=ancestor::*[contains(., "Processing Status:")][1]'
         )
 
-        expect(status).to_contain_text(
-            re.compile(r"Processing Status:\s*SUCCESS"),
-            timeout=60_000,
-        )
-        expect(status).to_contain_text(
-            re.compile(r"LineItem Status:\s*SUCCESS"),
-            timeout=60_000,
-        )
+        try:
+            expect(status).to_contain_text(re.compile(r"Processing Status:\s*SUCCESS"), timeout=1000)
+            expect(status).to_contain_text(re.compile(r"LineItem Status:\s*SUCCESS"), timeout=1000)
+        except (Error, AssertionError):
+            workflow.detect_simulator_errors(page, order, "Credit Check")
+            raise BrowserWorkflowError("Credit check returned a non-success qualification status.") from None
 
         print("PASS: Order qualification succeeded.")
 
