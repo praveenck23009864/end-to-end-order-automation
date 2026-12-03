@@ -1,4 +1,5 @@
 """Authenticated local API serving protected customer records."""
+
 from contextlib import asynccontextmanager
 import os
 import re
@@ -8,7 +9,16 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -16,11 +26,20 @@ from starlette.requests import HTTPConnection
 from pydantic import BaseModel, Field, StrictBool
 
 import database as db
+import api_client
 from new import validate_order
 from sensitive_data import (
-    SensitiveDataError, assert_non_sensitive_order, get_api_token, SAFE_STAGES,
+    SensitiveDataError,
+    assert_non_sensitive_order,
+    get_api_token,
+    SAFE_STAGES,
 )
-from jwe_crypto import JWEError, MAX_JWE_BYTES, decrypt_sensitive_submission, public_key_document
+from jwe_crypto import (
+    JWEError,
+    MAX_JWE_BYTES,
+    decrypt_sensitive_submission,
+    public_key_document,
+)
 from sensitive_schemas import SensitivePayloadError
 from run_events import hub as run_event_hub
 
@@ -39,6 +58,7 @@ def _safe_worker_detail(error, payload=None, order=None):
     values = set()
     if isinstance(payload, dict):
         values.update(v for v in payload.values() if isinstance(v, str) and v)
+
     def collect_order_values(value):
         if isinstance(value, dict):
             for item in value.values():
@@ -63,11 +83,17 @@ def authorize(
     request: HTTPConnection,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ):
-    supplied = credentials.credentials if credentials is not None else (
-        request.query_params.get("token", "") if request.scope.get("type") == "websocket" else ""
+    supplied = (
+        credentials.credentials
+        if credentials is not None
+        else (
+            request.query_params.get("token", "")
+            if request.scope.get("type") == "websocket"
+            else ""
+        )
     )
-    if (
-        not secrets.compare_digest(supplied.encode("utf-8"), request.app.state.api_token.encode("ascii"))
+    if not secrets.compare_digest(
+        supplied.encode("utf-8"), request.app.state.api_token.encode("ascii")
     ):
         raise HTTPException(401, "Authentication required.")
 
@@ -109,7 +135,10 @@ async def missing(request, error):
 async def conflict(request, error):
     return JSONResponse(
         status_code=409,
-        content={"detail": str(error) or "Record conflict. Check the existing run before retrying."},
+        content={
+            "detail": str(error)
+            or "Record conflict. Check the existing run before retrying."
+        },
     )
 
 
@@ -125,22 +154,21 @@ async def sensitive_failure(request, error):
 @app.exception_handler(SensitivePayloadError)
 async def invalid_sensitive_payload(request, error):
     return JSONResponse(
-        status_code=422, content={"detail": "Sensitive submission could not be verified."}
+        status_code=422,
+        content={"detail": "Sensitive submission could not be verified."},
     )
 
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request, error):
-    return JSONResponse(
-        status_code=422, content={"detail": "Invalid request fields."}
-    )
+    return JSONResponse(status_code=422, content={"detail": "Invalid request fields."})
 
 
 class NewOrder(BaseModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     data: dict
     source_id: str | None = None
-    verified_runs: dict[str, Literal['submitted', 'not_submitted']] | None = None
+    verified_runs: dict[str, Literal["submitted", "not_submitted"]] | None = None
 
 
 class StartRun(BaseModel):
@@ -150,10 +178,16 @@ class StartRun(BaseModel):
 class Progress(BaseModel):
     status: Literal["running", "installation_completed", "failed", "cancelled"]
     stage: str = Field(min_length=1, max_length=120)
-    error_code: Literal[
-        "automation_error", "api_unavailable", "interrupted",
-        "startup_error", "manual_recovery",
-    ] | None = None
+    error_code: (
+        Literal[
+            "automation_error",
+            "api_unavailable",
+            "interrupted",
+            "startup_error",
+            "manual_recovery",
+        ]
+        | None
+    ) = None
 
 
 class JweSubmission(BaseModel):
@@ -191,9 +225,14 @@ def create_order(order: NewOrder):
         raise HTTPException(422, "Invalid non-sensitive order fields.") from None
     if order.source_id is not None:
         from new import URL
-        if URL != 'https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/':
-            raise db.Conflict('Fresh orders are restricted to the authorized simulator.')
-        db.create_demo_order(order.id, order.data, order.source_id, order.verified_runs or {})
+
+        if URL != "https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/":
+            raise db.Conflict(
+                "Fresh orders are restricted to the authorized simulator."
+            )
+        db.create_demo_order(
+            order.id, order.data, order.source_id, order.verified_runs or {}
+        )
         return {"id": order.id}
     result = db.import_orders({order.id: order.data})
     if result["skipped"]:
@@ -218,6 +257,7 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
     with _ACTIVE_WORKER_LOCK:
         _ACTIVE_WORKER_RUNS.add(run_id)
     try:
+
         def heartbeat():
             while not stop.wait(db.WORKER_HEARTBEAT_SECONDS):
                 try:
@@ -243,16 +283,37 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
         final = db.get_run(run_id)
         from run_events import hub
         from webhook_delivery import send_run_event
+
         completion = db.get_order_confirmation(run_id)
-        kind = "run.completed" if final["status"] == "installation_completed" else "run.failed" if final["status"] == "failed" else None
+        kind = (
+            "run.completed"
+            if final["status"] == "installation_completed"
+            else "run.failed" if final["status"] == "failed" else None
+        )
         if kind:
-            hub.publish(run_id, {"type": "status", "status": final["status"], "stage": final["stage"]})
-            threading.Thread(target=send_run_event, args=(kind, run_id, final["status"],
-                completion.get("provider_order_id") if completion else None), daemon=True).start()
+            hub.publish(
+                run_id,
+                {"type": "status", "status": final["status"], "stage": final["stage"]},
+            )
+            threading.Thread(
+                target=send_run_event,
+                args=(
+                    kind,
+                    run_id,
+                    final["status"],
+                    completion.get("provider_order_id") if completion else None,
+                ),
+                daemon=True,
+            ).start()
     except BaseException as error:
         try:
             current = db.get_run(run_id)
-            if current.get("submission_state") in ("attempting", "placing", "ambiguous", "unknown"):
+            if current.get("submission_state") in (
+                "attempting",
+                "placing",
+                "ambiguous",
+                "unknown",
+            ):
                 if current.get("submission_state") in ("attempting", "placing"):
                     db.set_submission_state(run_id, "ambiguous")
                 db.update_run(
@@ -260,9 +321,13 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
                 )
             else:
                 code = (
-                    "interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit))
-                    else "api_unavailable" if isinstance(error, api_client.ApiError)
-                    else "startup_error"
+                    "interrupted"
+                    if isinstance(error, (KeyboardInterrupt, SystemExit))
+                    else (
+                        "api_unavailable"
+                        if isinstance(error, api_client.ApiError)
+                        else "startup_error"
+                    )
                 )
                 db.update_run(run_id, "failed", "opening simulator", code)
         except Exception as persist_error:
@@ -296,6 +361,7 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
             )
         try:
             from jwe_crypto import clear_sensitive_mapping
+
             clear_sensitive_mapping(payload)
         except Exception as clear_error:
             print(
@@ -306,7 +372,9 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
 
 
 @app.post("/runs/{run_id}/sensitive", status_code=202)
-def submit_sensitive(run_id: str, body: JweSubmission, background_tasks: BackgroundTasks):
+def submit_sensitive(
+    run_id: str, body: JweSubmission, background_tasks: BackgroundTasks
+):
     current = db.get_run(run_id)
     if current["status"] != "running":
         raise db.Conflict("Sensitive data can only be attached to an active run.")
@@ -318,7 +386,10 @@ def submit_sensitive(run_id: str, body: JweSubmission, background_tasks: Backgro
         payload, payment_required = decrypt_sensitive_submission(
             body.jwe, order_id=order_id, run_id=run_id
         )
-        if str(order.get("EZ Enroll", "")).strip().lower() == "yes" and not payment_required:
+        if (
+            str(order.get("EZ Enroll", "")).strip().lower() == "yes"
+            and not payment_required
+        ):
             raise JWEError("EZ Enroll requires payment field verification.")
         worker_id = uuid4().hex
         db.register_run_worker(run_id, worker_id, os.getpid())
@@ -338,7 +409,8 @@ def submit_sensitive(run_id: str, body: JweSubmission, background_tasks: Backgro
         try:
             latest = db.get_run(run_id)
             if latest.get("status") == "running" and latest.get("submission_state") in (
-                "not_attempted", "not_submitted"
+                "not_attempted",
+                "not_submitted",
             ):
                 db.update_run(
                     run_id, "failed", "preparing automation steps", "startup_error"
@@ -355,6 +427,7 @@ def submit_sensitive(run_id: str, body: JweSubmission, background_tasks: Backgro
         finally:
             if payload is not None:
                 from jwe_crypto import clear_sensitive_mapping
+
                 clear_sensitive_mapping(payload)
         raise
     return {"accepted": True}
@@ -378,9 +451,12 @@ def run(run_id: str):
 @app.get("/runs/{run_id}/screenshots/{filename}")
 def run_screenshot(run_id: str, filename: str):
     db.get_run(run_id)
-    if Path(filename).name != filename or not re.fullmatch(r"(?:[APICKTS][0-9]{1,2}-error-\d+|close-call-[0-9a-f]+)\.png", filename):
+    if Path(filename).name != filename or not re.fullmatch(
+        r"(?:[APICKTS][0-9]{1,2}-error-\d+|close-call-[0-9a-f]+)\.png", filename
+    ):
         raise HTTPException(404, "Screenshot not found.")
     from run_events import hub
+
     confirmation = db.get_order_confirmation(run_id)
     if not hub.owns_screenshot(run_id, filename) and not confirmation:
         raise HTTPException(404, "Screenshot not found.")
@@ -390,7 +466,9 @@ def run_screenshot(run_id: str, filename: str):
         candidate = (root / "screenshots" / filename).resolve()
     if candidate.parent not in (root, root / "screenshots") or not candidate.is_file():
         raise HTTPException(404, "Screenshot not found.")
-    return FileResponse(candidate, media_type="image/png", headers={"Cache-Control": "no-store"})
+    return FileResponse(
+        candidate, media_type="image/png", headers={"Cache-Control": "no-store"}
+    )
 
 
 @app.post("/runs/{run_id}/recovery")
@@ -408,7 +486,9 @@ def progress(run_id: str, body: Progress):
     if body.stage not in SAFE_STAGES:
         raise HTTPException(422, "Use a predefined workflow stage.")
     result = db.update_run(run_id, body.status, body.stage, body.error_code)
-    run_event_hub.publish(run_id, {"type": "status", "status": result["status"], "stage": result["stage"]})
+    run_event_hub.publish(
+        run_id, {"type": "status", "status": result["status"], "stage": result["stage"]}
+    )
     return result
 
 
@@ -425,10 +505,13 @@ async def run_events(websocket: WebSocket, run_id: str, token: str = ""):
     await websocket.accept()
     queue = __import__("asyncio").Queue(maxsize=100)
     import asyncio
+
     loop = asyncio.get_running_loop()
     run_event_hub.subscribe(run_id, loop, queue)
     try:
-        await websocket.send_json({"type": "snapshot", "status": current["status"], "stage": current["stage"]})
+        await websocket.send_json(
+            {"type": "snapshot", "status": current["status"], "stage": current["stage"]}
+        )
         while True:
             await websocket.send_json(await queue.get())
     except WebSocketDisconnect:

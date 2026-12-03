@@ -77,6 +77,11 @@ def load_order(key):
     return request("GET", "/orders/" + quote(key, safe=""))["data"]
 
 
+def create_demo_order(key, data, source_id, verified_runs):
+    return request("POST", "/orders", {"id": key, "data": data,
+                   "source_id": source_id, "verified_runs": verified_runs})
+
+
 def begin_run(key, run_id):
     return request(
         "POST", "/orders/" + quote(key, safe="") + "/runs", {"run_id": run_id}
@@ -97,6 +102,21 @@ def list_runs(*, order_id=None, status=None):
         if len(batch) < 100:
             return results
         offset += 100
+
+
+def get_run(run_id):
+    return request("GET", "/runs/" + quote(run_id, safe=""))
+
+
+def submit_correction(run_id, request_id, *, value=None, jwe=None):
+    body = {"request_id": request_id}
+    body["jwe" if jwe is not None else "value"] = jwe if jwe is not None else value
+    return request("POST", "/runs/" + quote(run_id, safe="") + "/correction", body)
+
+
+def cancel_correction(run_id, request_id):
+    return request("POST", "/runs/" + quote(run_id, safe="")
+                   + "/correction/" + quote(request_id, safe="") + "/cancel")
 
 
 def get_sensitive_public_key():

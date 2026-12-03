@@ -20,4 +20,20 @@ orders*.json
 # Logs and sensitive debugging output
 *.log
 debug.log
-temporary_input.txt
+temporary_input.
+
+.venv/
+.venv-1/
+.venv311/
+__pycache__/
+.pytest_cache/
+code_backups/
+database_backups/
+reports/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.env
+orders.encrypted.json
+scenario_orders.json

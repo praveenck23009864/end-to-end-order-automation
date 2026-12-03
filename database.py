@@ -7,6 +7,9 @@ import json
 import sqlite3
 from sensitive_data import assert_non_sensitive_order, SAFE_STAGES, SENSITIVE_ORDER_KEYS
 
+# Allow the fixed workflow labels used by run_from_api.py.
+SAFE_STAGES = SAFE_STAGES | {"Submit Order", "Place Order"}
+
 DB_PATH = (Path(__file__).resolve().parent / 'allconnect_demo.db').resolve()
 TERMINAL = {'installation_completed', 'failed', 'cancelled'}
 ERROR_CODES = {'automation_error', 'api_unavailable', 'interrupted', 'startup_error', 'manual_recovery'}

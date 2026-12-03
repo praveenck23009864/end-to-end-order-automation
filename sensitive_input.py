@@ -99,8 +99,12 @@ def collect_sensitive_payload(
     payload = {}
     try:
         output("========== SENSITIVE INPUT ==========")
-        values["SSN"] = _read_required("SSN: ", reader=reader, output=output)
-        values["DOB"] = _read_required("DOB: ", reader=reader, output=output)
+        values["SSN"] = _read_required(
+            "SSN: ", reader=reader, output=output
+        )
+        values["DOB"] = _read_required(
+            "DOB: ", reader=reader, output=output
+        )
 
         if payment_required:
             output("")
@@ -129,8 +133,8 @@ def collect_sensitive_payload(
 
         payload.update(
             {
-                "ssn": values["SSN"],
-                "dob": values["DOB"],
+                "ssn": values.get("SSN", ""),
+                "dob": values.get("DOB", ""),
                 "card_type": values.get("CARD_TYPE", ""),
                 "card_number": values.get("CARD_NUMBER", ""),
                 "cardholder_name": values.get("CARDHOLDER_NAME", ""),
