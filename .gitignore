@@ -37,3 +37,4 @@ reports/
 .env
 orders.encrypted.json
 scenario_orders.json
+.vscode/
