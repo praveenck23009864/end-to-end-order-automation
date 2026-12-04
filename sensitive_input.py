@@ -31,6 +31,8 @@ PAYMENT_REQUIRED_KEYS = {
 def _read_required(prompt, *, reader, output):
     while True:
         value = reader(prompt)
+        if value and value.strip().upper() in {"STOP", "CANCEL"}:
+            raise KeyboardInterrupt
         if value and value.strip():
             return value.strip()
         output("A value is required. Please try again.")
@@ -75,6 +77,8 @@ def select_card_type(*, reader=None, output=print):
         reader = input
     while True:
         selection = reader("Enter card type: ")
+        if str(selection).strip().upper() in {"STOP", "CANCEL"}:
+            raise KeyboardInterrupt
         card_type = CARD_TYPES.get(str(selection).strip())
         if card_type is not None:
             return card_type

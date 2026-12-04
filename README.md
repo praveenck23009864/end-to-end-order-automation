@@ -76,7 +76,7 @@ Non-local API communication must use HTTPS. The client rejects non-HTTPS
 non-loopback URLs. Keep debug logging, screenshots, traces, video, and HAR
 recording disabled during sensitive entry. Do not add request-body logging.
 
-## Live run events and optional webhooks
+## Live run events
 
 Authenticated clients can follow a run over `ws://127.0.0.1:8000/ws/runs/{run_id}`
 using the API bearer token as the `token` query parameter (or an Authorization
@@ -86,14 +86,6 @@ with the same run ID to receive a current status snapshot followed by live event
 Screenshot references are filenames only; retrieve a reference through the
 authenticated `/runs/{run_id}/screenshots/{filename}` route. Screenshots remain
 local and are not included in WebSocket messages.
-
-Webhooks are disabled unless both `ALLCONNECT_WEBHOOK_URL` and
-`ALLCONNECT_WEBHOOK_SECRET` are configured. Use an approved public HTTPS endpoint
-and a high-entropy secret. Notifications contain only event ID, event type, run
-ID, status and confirmed provider order ID. Requests carry an
-`X-Allconnect-Signature: sha256=...` HMAC-SHA256 signature, use a four-second
-timeout and at most three delivery attempts. Webhook failures do not affect the
-workflow or retry order submission.
 
 ## Stale run recovery
 

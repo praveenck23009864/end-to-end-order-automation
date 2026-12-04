@@ -25,58 +25,60 @@ def test_threadsafe_event_delivery_and_disconnect_cleanup():
     loop.close()
 
 
-def test_websocket_requires_token_and_sends_run_snapshot(monkeypatch):
-    api.app.state.api_token = "a" * 64
+@pytest.fixture
+def journal_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "ws.db")
     monkeypatch.setattr(api, "get_api_token", lambda: "a" * 64)
-    monkeypatch.setattr(database, "init_db", lambda: None)
-    monkeypatch.setattr(database, "check_stored_protection", lambda: None)
-    monkeypatch.setattr(database, "get_run", lambda run_id: {"id": run_id, "status": "running", "stage": "Credit Check"})
     with TestClient(api.app) as client:
-        try:
-            with client.websocket_connect("/ws/runs/run-1?token=wrong"):
-                assert False, "unauthorized websocket connected"
-        except Exception:
+        database.import_orders({"1": {"Customer ID": "1", "Test Case ID": "A2"}})
+        database.start_run("1", "run-1")
+        yield client
+
+
+def test_websocket_requires_token_and_sends_run_snapshot(journal_client):
+    from starlette.websockets import WebSocketDisconnect
+    headers = {"Authorization": "Bearer " + "a" * 64}
+    with pytest.raises((WebSocketDisconnect, RuntimeError)) as error:
+        with journal_client.websocket_connect("/ws/runs/run-1", headers={"Authorization": "Bearer wrong"}):
+            pytest.fail("Invalid bearer accepted")
+    with journal_client.websocket_connect("/ws/runs/run-1", headers=headers) as socket:
+        snap = socket.receive_json()
+        assert snap["case_id"] == "A2" and snap["percent"] == 0
+        event = socket.receive_json()
+        assert event["type"] == "started"
+    assert journal_client.post("/runs/run-1/cancel").status_code == 401
+    result = journal_client.post("/runs/run-1/cancel", headers=headers).json()
+    assert result["status"] == "CANCELLED_BY_USER"
+    with journal_client.websocket_connect(f"/ws/runs/run-1?after={event['id']}", headers=headers) as socket:
+        assert socket.receive_json()["stopped"]
+        replay = [socket.receive_json() for _ in range(3)]
+        assert [e["type"] for e in replay] == ["cancellation_requested", "stopped", "result"]
+        assert len({e["id"] for e in replay}) == 3
+
+
+def test_monitor_reconnect_skips_duplicates_and_recovers_terminal_history(journal_client):
+    import monitor_websocket as monitor
+    import run_journal as journal
+    events = journal.history("run-1", 0)
+    snapshot = journal.current("run-1")
+    database.request_cancel("run-1")
+    final = journal.current("run-1")
+    replay = journal.history("run-1", 0)
+    connections = iter([[snapshot, events[0]], [final, *replay]])
+    urls, output = [], []
+    class Socket:
+        def __init__(self, values):
+            self.values = iter(values)
+        def recv(self):
+            value = next(self.values, None)
+            return json.dumps(value) if value else ""
+        def close(self):
             pass
-        with client.websocket_connect("/ws/runs/run-1?token=" + "a" * 64) as socket:
-            assert socket.receive_json() == {"type": "snapshot", "status": "running", "stage": "Credit Check"}
-
-
-def test_websocket_error_screenshot_progress_reconnect_and_confirmation(tmp_path, monkeypatch):
-    token = "b" * 64
-    api.app.state.api_token = token
-    monkeypatch.setattr(api, "get_api_token", lambda: token)
-    monkeypatch.setattr(database, "init_db", lambda: None)
-    monkeypatch.setattr(database, "check_stored_protection", lambda: None)
-    monkeypatch.setattr(database, "get_run", lambda run_id: {"id": run_id, "status": "running", "stage": "Credit Check"})
-    screenshot_dir = tmp_path / "reports"
-    screenshot_dir.mkdir()
-    screenshot = screenshot_dir / "K4-error-123.png"
-    screenshot.write_bytes(b"synthetic-png")
-    monkeypatch.setattr(api, "__file__", str(tmp_path / "api.py"))
-    monkeypatch.setattr(run_from_api, "capture_case_error", lambda *_: str(screenshot))
-    with sync_playwright() as playwright, TestClient(api.app) as client:
-        browser = playwright.chromium.launch(headless=True)
-        page = browser.new_page()
-        page.set_content('<iframe id="checkoutContent"></iframe>')
-        page.frames[1].set_content('<div class="notice-overlay"><div class="notice" role="alertdialog"><p>We could not verify identity.</p><input class="cbtn"></div></div>')
-        page._run_id = "run-synthetic"
-        try:
-            with client.websocket_connect(f"/ws/runs/run-synthetic?token={token}") as socket:
-                assert socket.receive_json()["type"] == "snapshot"
-                from run_events import hub
-                hub.publish("run-synthetic", {"type": "progress", "stage": "Credit Check", "step": 10, "total_steps": 13})
-                assert socket.receive_json()["type"] == "progress"
-                with pytest.raises(Exception, match="Simulator reported"):
-                    run_from_api.detect_simulator_errors(page, {"Test Case ID": "K4"}, "Credit Check")
-                error = socket.receive_json()
-                assert error["type"] == "simulator_error"
-                assert error["message"] == "We could not verify identity."
-                ref = error["screenshot_ref"]
-                response = client.get(f"/runs/run-synthetic/screenshots/{ref}", headers={"Authorization": f"Bearer {token}"})
-                assert response.content == b"synthetic-png"
-                hub.publish("run-synthetic", {"type": "order_confirmed", "provider_order_id": "SYNTH-ORDER-1"})
-                assert socket.receive_json() == {"type": "order_confirmed", "provider_order_id": "SYNTH-ORDER-1"}
-            with client.websocket_connect(f"/ws/runs/run-synthetic?token={token}") as socket:
-                assert socket.receive_json()["type"] == "snapshot"
-        finally:
-            browser.close()
+    def connect(url, header, timeout):
+        urls.append(url)
+        assert header == ["Authorization: Bearer fixture"]
+        return Socket(next(connections))
+    monitor.monitor_run("run-1", "fixture", connector=connect, output=output.append, sleep=lambda _: None, max_retries=2)
+    assert urls[-1].endswith("after=" + str(events[0]["id"]))
+    assert sum(" | started | " in line for line in output) == 1
+    assert sum(" | result | " in line for line in output) == 1

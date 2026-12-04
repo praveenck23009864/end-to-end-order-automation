@@ -3,3 +3,5 @@ jwcrypto==1.6.2
 fastapi
 uvicorn
 playwright
+websocket-client
+websockets

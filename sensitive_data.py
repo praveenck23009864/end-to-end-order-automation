@@ -53,6 +53,7 @@ SAFE_STAGES = {
     "payment fields verified; stopped for manual review",
     "sample payment and Forward", "payment Forward clicked",
     "manual recovery", "legacy stage omitted",
+    "Submit Order", "Place Order",
 }
 
 
@@ -314,9 +315,16 @@ def protect_order(order, customer_id):
 
 def require_private_browser_logging():
     """This runner must not launch with Playwright debug output enabled."""
-    debug = os.environ.get("DEBUG", "")
-    inspector = os.environ.get("PWDEBUG", "")
-    if debug or inspector not in {"", "0"}:
+    # DEBUG is also used by unrelated tooling for labels such as "release".
+    # Block explicit debug modes while allowing non-debug environment names.
+    debug = os.environ.get("DEBUG", "").strip().casefold()
+    inspector = os.environ.get("PWDEBUG", "").strip().casefold()
+    debug_enabled = (
+        debug in {"1", "true", "yes", "on", "debug", "pwdebug"}
+        or debug.startswith("pw:")
+    )
+    inspector_enabled = inspector not in {"", "0", "false", "no", "off"}
+    if debug_enabled or inspector_enabled:
         raise SensitiveDataError(
             "Clear DEBUG and PWDEBUG before running sensitive form entry."
         )

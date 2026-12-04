@@ -177,6 +177,8 @@ def make_row(case, payload, scenario, status, actual, blocker, duration=""):
         "remaining_blocker": blocker,
         "scenario_context": "",
         "screenshot": "",
+        "expected_provider_unavailability_status": "",
+        "provider_recovery_status": "",
     }
 
 
@@ -419,7 +421,11 @@ def inspect_checkpoint(page, row, order, automation):
         # The visible ProviderVZ product logo has numeric alt text in Concert.
         vz_only = bool(providers) and all(names == ["15506401"] for names in providers)
         recommendations_match = bool(available) and all(p.startswith("ProviderVZ") for p in available) and any(r.startswith("ProviderXX\tNot Available") for r in rows)
-        return recommendations_match and vz_only, row["final_actual"] + f"; Internet products: {len(providers)} cards, ProviderVZ only={vz_only}; logo IDs={providers}"
+        detected = recommendations_match and vz_only
+        row["expected_provider_unavailability_status"] = "PASS" if detected else "FAIL"
+        row["provider_recovery_status"] = "not requested; checkpoint result preserved"
+        row["final_actual"] = "Expected ProviderXX unavailability " + ("detected" if detected else "not detected") + ". " + row["final_actual"]
+        return detected, row["final_actual"] + f"; Internet products: {len(providers)} cards, ProviderVZ only={vz_only}; logo IDs={providers}"
 
     automation.check_provider_availability(page, order)
     row["stage_reached"] = "Internet products"
@@ -456,6 +462,7 @@ def observe_case(row, order, demo_password=None):
         with workflow.sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=False)
             page = browser.new_page()
+            setattr(page, "_test_case_id", row["case_id"])
             try:
                 row["stage_reached"] = "Opening configured simulator"
                 page.goto(workflow.automation.URL, wait_until="domcontentloaded", timeout=60000)
@@ -492,7 +499,7 @@ def observe_case(row, order, demo_password=None):
                         print("Diagnostic capture:", type(capture_error).__name__, flush=True)
     except Exception as error:
         diagnostic = scenario_diagnostic(order, row["stage_reached"], error)
-        row.update(final_status="BLOCKED" if isinstance(error, PermissionError) or row["stage_reached"] in {"Fixture validation only", "Launching Chromium", "Opening configured simulator", "Waiting for authorized simulator session"} else "FAIL", final_actual=f"Stopped at {row['stage_reached']}.",
+        row.update(final_status="BLOCKED" if isinstance(error, PermissionError) or type(error).__name__ == "ProviderCheckoutUnsupported" or row["stage_reached"] in {"Fixture validation only", "Launching Chromium", "Opening configured simulator", "Waiting for authorized simulator session"} else "FAIL", final_actual=f"Stopped at {row['stage_reached']}.",
                    remaining_blocker=diagnostic["text"])
     finally:
         if row["final_status"] != "PASS":
@@ -535,6 +542,8 @@ def write_reports(rows, mode):
         "Scenario context": "scenario_context", "Duration": "duration_seconds", "Remaining Blocker": "remaining_blocker",
     }
     column_map["Screenshot"] = "screenshot"
+    column_map["Expected Provider Availability"] = "expected_provider_unavailability_status"
+    column_map["Provider Recovery"] = "provider_recovery_status"
     column_map["Result type"] = "result_type"
     column_map["Failure cause"] = "failure_cause"
     columns = list(column_map)

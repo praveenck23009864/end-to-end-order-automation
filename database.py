@@ -5,14 +5,19 @@ import os
 from pathlib import Path
 import json
 import sqlite3
+import re
+import run_journal as journal
+from decimal import Decimal, InvalidOperation
 from sensitive_data import assert_non_sensitive_order, SAFE_STAGES, SENSITIVE_ORDER_KEYS
 
 # Allow the fixed workflow labels used by run_from_api.py.
 SAFE_STAGES = SAFE_STAGES | {"Submit Order", "Place Order"}
 
 DB_PATH = (Path(__file__).resolve().parent / 'allconnect_demo.db').resolve()
-TERMINAL = {'installation_completed', 'failed', 'cancelled'}
+TERMINAL = {'installation_completed', 'failed', 'cancelled', 'CANCELLED_BY_USER'}
 ERROR_CODES = {'automation_error', 'api_unavailable', 'interrupted', 'startup_error', 'manual_recovery'}
+ERROR_CODES |= {'USER_CORRECTABLE_ERROR', 'MANUAL_INTERVENTION_REQUIRED', 'EXPECTED_SCENARIO_ERROR',
+                'NETWORK_ERROR', 'SERVER_ERROR', 'BROWSER_DISCONNECTED', 'AMBIGUOUS_SUBMISSION', 'UNEXPECTED_ERROR'}
 STALE_RUN_AFTER_SECONDS = 15 * 60
 WORKER_HEARTBEAT_SECONDS = 10
 WORKER_HEARTBEAT_TIMEOUT_SECONDS = 45
@@ -39,6 +44,43 @@ def connection():
     finally:
         con.close()
 
+def migrate_run_control(con):
+    # SQLite requires a transactional table rebuild to expand an existing CHECK.
+    con.commit()
+    con.execute('PRAGMA foreign_keys=OFF')
+    try:
+        con.execute('BEGIN IMMEDIATE')
+        sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'").fetchone()[0]
+        if 'CANCELLED_BY_USER' not in sql and 'CHECK' in sql.upper():
+            updated, count = re.subn(r"('cancelled'\s*)\)", r"\1,'CANCELLED_BY_USER')", sql, count=1)
+            if count != 1:
+                raise RuntimeError('Unrecognized runs status constraint.')
+            indexes = con.execute("SELECT sql FROM sqlite_master WHERE tbl_name='runs' AND type IN ('index','trigger') AND sql IS NOT NULL").fetchall()
+            con.execute(re.sub(r'(?i)CREATE TABLE\s+"?runs"?', 'CREATE TABLE runs_migration', updated, count=1))
+            con.execute('INSERT INTO runs_migration SELECT * FROM runs')
+            con.execute('DROP TABLE runs')
+            con.execute('ALTER TABLE runs_migration RENAME TO runs')
+            for item in indexes:
+                con.execute(item[0])
+        columns = {row['name'] for row in con.execute('PRAGMA table_info(runs)')}
+        for name, definition in [('cancel_reason', 'TEXT'), ('stopped_at', 'TEXT'),
+                                 ('cancel_verified', 'INTEGER NOT NULL DEFAULT 0'),
+                                 ('authorization', "TEXT NOT NULL DEFAULT 'pending'")]:
+            if name not in columns:
+                con.execute(f'ALTER TABLE runs ADD COLUMN {name} {definition}')
+        con.execute("""CREATE TABLE IF NOT EXISTS run_journal (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES runs(id),
+            kind TEXT NOT NULL, stage TEXT NOT NULL, event TEXT, notify INTEGER NOT NULL DEFAULT 0,
+            lease_until REAL NOT NULL DEFAULT 0)""")
+        con.execute('CREATE INDEX IF NOT EXISTS journal_by_run ON run_journal(run_id,id)')
+        if con.execute('PRAGMA foreign_key_check').fetchone():
+            raise Conflict('Run migration failed foreign key verification.')
+        con.commit()
+    finally:
+        con.rollback()
+        con.execute('PRAGMA foreign_keys=ON')
+
+
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     with connection() as con:
@@ -51,7 +93,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS runs (
             id TEXT PRIMARY KEY,
             order_id TEXT NOT NULL REFERENCES orders(id),
-            status TEXT NOT NULL CHECK(status IN ('running','installation_completed','failed','cancelled')),
+            status TEXT NOT NULL CHECK(status IN ('running','installation_completed','failed','cancelled','CANCELLED_BY_USER')),
             stage TEXT NOT NULL, error_code TEXT,
             started_at TEXT NOT NULL, updated_at TEXT NOT NULL,
             finished_at TEXT, order_snapshot TEXT NOT NULL,
@@ -77,6 +119,20 @@ def init_db():
             plan TEXT NOT NULL,
             screenshot_path TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS plan_replacements (
+            run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            original_provider TEXT NOT NULL, original_provider_id TEXT NOT NULL,
+            original_plan TEXT NOT NULL, original_price TEXT NOT NULL,
+            selected_provider TEXT NOT NULL, selected_provider_id TEXT NOT NULL,
+            selected_plan TEXT NOT NULL, selected_price TEXT NOT NULL,
+            differences TEXT NOT NULL, confirmed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS provider_observations (
+            run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            case_id TEXT NOT NULL CHECK(case_id='A3'),
+            expected_status TEXT NOT NULL CHECK(expected_status IN ('PASS','FAIL')),
+            observed_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS demo_order_sources (
             order_id TEXT PRIMARY KEY REFERENCES orders(id),
             source_id TEXT NOT NULL REFERENCES orders(id),
@@ -93,6 +149,9 @@ def init_db():
             con.execute(
                 "ALTER TABLE runs ADD COLUMN submission_state TEXT NOT NULL DEFAULT 'not_attempted'"
             )
+        from recovery_store import create_schema
+        create_schema(con)
+        migrate_run_control(con)
 
 def import_orders(orders, update=False):
     added = skipped = updated = 0
@@ -123,6 +182,8 @@ def _check_demo_history(con, source_id, verified):
     for row in rows:
         if row['status'] == 'running':
             raise Conflict('An active run exists for this test case. Stop and resolve it before retesting.')
+        if row['status'] == 'CANCELLED_BY_USER' and not row['cancel_verified']:
+            raise Conflict('Verify the stopped run and simulator outcome through recovery before restarting.')
         state = row['submission_state']
         unresolved = (state not in ('not_attempted', 'not_submitted', 'confirmed') or
                       (row['status'] == 'installation_completed' and state == 'not_attempted'
@@ -217,6 +278,9 @@ def start_run(key, run_id):
             (key,),
         ).fetchone():
             raise Conflict('A previous submission outcome is unresolved. Verify the simulator outcome before retesting; do not automatically retry.')
+        if con.execute("SELECT 1 FROM runs WHERE order_id=? AND status='CANCELLED_BY_USER' AND cancel_verified=0",
+                       (key,)).fetchone():
+            raise Conflict('Verify the stopped run and simulator outcome through recovery before restarting.')
         stamp = now()
         con.execute('''INSERT INTO runs (
             id,order_id,status,stage,error_code,started_at,updated_at,finished_at,
@@ -225,15 +289,51 @@ def start_run(key, run_id):
                     (run_id,key,'running','opening simulator',None,stamp,stamp,None,
                      order['payload'],0,'not_attempted'))
         row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        journal.append(con, run_id, 'started')
     return public_run(row)
+
+
+def request_cancel(run_id, reason='operator', *, worker_stopped=False):
+    if reason not in {'operator', 'stop', 'cancel', 'interrupt', 'input_closed'}:
+        raise ValueError('Unknown cancellation reason.')
+    with connection() as con:
+        con.execute('BEGIN IMMEDIATE')
+        row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        if row is None:
+            raise Missing('Run not found.')
+        if row['status'] != 'running' or row['stopped_at']:
+            return public_run(row)
+        if not row['cancel_reason']:
+            con.execute('UPDATE runs SET cancel_reason=?, updated_at=? WHERE id=?', (reason, now(), run_id))
+            journal.append(con, run_id, 'cancellation_requested')
+        active = con.execute('SELECT 1 FROM run_workers WHERE run_id=? AND active=1', (run_id,)).fetchone()
+        if worker_stopped or not active:
+            state = row['submission_state']
+            status = 'CANCELLED_BY_USER'
+            code = 'interrupted'
+            if state == 'confirmed':
+                status, code = 'installation_completed', None
+            elif state not in {'not_attempted', 'not_submitted'}:
+                state, status, code = 'ambiguous', 'running', 'AMBIGUOUS_SUBMISSION'
+            stamp = now()
+            con.execute('''UPDATE runs SET status=?,submission_state=?,error_code=?,updated_at=?,
+                stopped_at=?,finished_at=? WHERE id=?''',
+                        (status, state, code, stamp, stamp, stamp if status in TERMINAL else None, run_id))
+            journal.append(con, run_id, 'stopped')
+            journal.append(con, run_id, 'result')
+        return public_run(con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone())
+
 
 def claim_submission_action(run_id, expected, state):
     """Atomically claim a non-repeatable browser action before clicking."""
     if (expected, state) not in {('not_attempted', 'attempting'), ('attempting', 'placing')}:
         raise ValueError('Invalid submission action.')
     with connection() as con:
-        changed = con.execute("UPDATE runs SET submission_state=? WHERE id=? AND status='running' AND submission_state=?",
+        changed = con.execute("UPDATE runs SET submission_state=? WHERE id=? AND status='running' AND cancel_reason IS NULL AND submission_state=?",
                               (state, run_id, expected))
+        if changed.rowcount == 1 and state == 'attempting':
+            con.execute("UPDATE runs SET authorization='approved' WHERE id=?", (run_id,))
+            journal.append(con, run_id, 'authorization_approved')
         if changed.rowcount != 1:
             raise Conflict('Submission action already attempted or unresolved; verify simulator status before retrying.')
 
@@ -278,7 +378,11 @@ def save_order_confirmation(run_id, provider_order_id, plan, screenshot_path):
         snapshot = json.loads(row['order_snapshot'])
         if row['status'] != 'running' or row['submission_state'] not in ('attempting', 'placing'):
             raise Conflict('Confirmation requires an active submission attempt.')
-        if snapshot.get('Plan', '').strip().casefold() != plan.strip().casefold():
+        replacement = con.execute(
+            'SELECT selected_plan FROM plan_replacements WHERE run_id=?', (run_id,)
+        ).fetchone()
+        expected_plan = replacement['selected_plan'] if replacement else snapshot.get('Plan', '')
+        if expected_plan.strip().casefold() != plan.strip().casefold():
             raise Conflict('Confirmed plan does not match the order.')
         con.execute('INSERT INTO order_confirmations VALUES (?,?,?,?)',
                     (run_id, provider_order_id, plan, screenshot_path))
@@ -288,6 +392,100 @@ def get_order_confirmation(run_id):
     with connection() as con:
         row = con.execute('SELECT provider_order_id, plan FROM order_confirmations WHERE run_id=?', (run_id,)).fetchone()
     return dict(row) if row else None
+
+def save_plan_replacement(run_id, selection):
+    """Persist an explicitly confirmed replacement without changing the order snapshot."""
+    required = ('provider', 'provider_id', 'plan', 'price')
+    if not isinstance(selection, dict) or any(
+        not isinstance(selection.get(key), str) or not selection[key].strip()
+        or len(selection[key]) > 160 for key in required
+    ):
+        raise ValueError('Provider and plan selection fields are invalid.')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', selection['provider_id']):
+        raise ValueError('Provider identifier is invalid.')
+    try:
+        selected_price = Decimal(selection['price'].replace('$', '').strip())
+        if not selected_price.is_finite() or selected_price < 0:
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        raise ValueError('Selected plan price is invalid.') from None
+    with connection() as con:
+        con.execute('BEGIN IMMEDIATE')
+        run = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        if run is None:
+            raise Missing('Run not found.')
+        if run['status'] != 'running' or run['submission_state'] != 'not_attempted':
+            raise Conflict('A plan replacement can only be recorded before submission begins.')
+        if con.execute('SELECT 1 FROM plan_replacements WHERE run_id=?', (run_id,)).fetchone():
+            raise Conflict('A confirmed plan replacement is already recorded for this run.')
+        original = json.loads(run['order_snapshot'])
+        try:
+            original_price = Decimal(str(original['Base Price']))
+        except (KeyError, InvalidOperation, TypeError):
+            raise ValueError('Original plan price is invalid.') from None
+        original_fields = {
+            'provider': str(original.get('Provider', '')),
+            'provider_id': str(original.get('Provider ID', '')),
+            'plan': str(original.get('Plan', '')),
+        }
+        differences = []
+        for key, label in (('provider', 'Provider'), ('plan', 'Plan')):
+            if original_fields[key].casefold() != selection[key].casefold():
+                differences.append(f"{label}: {original_fields[key]} -> {selection[key]}")
+        if original_price != selected_price:
+            differences.append(f"Price: ${original_price:.2f} -> ${selected_price:.2f}")
+        original_speed = re.search(r'\d+(?:\.\d+)?\s*(?:Mbps|Gbps|Gigabit)', original_fields['plan'], re.I)
+        selected_speed = re.search(r'\d+(?:\.\d+)?\s*(?:Mbps|Gbps|Gigabit)', selection['plan'], re.I)
+        old_speed = original_speed[0] if original_speed else 'unspecified'
+        new_speed = selected_speed[0] if selected_speed else 'unspecified'
+        if old_speed.casefold() != new_speed.casefold():
+            differences.append(f'Speed: {old_speed} -> {new_speed}')
+        con.execute('''INSERT INTO plan_replacements VALUES (?,?,?,?,?,?,?,?,?,?,?)''', (
+            run_id, original_fields['provider'], original_fields['provider_id'],
+            original_fields['plan'], f'{original_price:.2f}', selection['provider'],
+            selection['provider_id'], selection['plan'], f'{selected_price:.2f}',
+            json.dumps(differences), now(),
+        ))
+        return {'run_id': run_id,
+                'original': {**original_fields, 'price': f'{original_price:.2f}'},
+                'selected': {'provider': selection['provider'],
+                             'provider_id': selection['provider_id'],
+                             'plan': selection['plan'], 'price': f'{selected_price:.2f}'},
+                'differences': differences, 'confirmed': True}
+
+def get_plan_replacement(run_id):
+    with connection() as con:
+        row = con.execute('SELECT * FROM plan_replacements WHERE run_id=?', (run_id,)).fetchone()
+    if row is None:
+        raise Missing('Plan replacement not found.')
+    item = dict(row)
+    item['differences'] = json.loads(item['differences'])
+    return item
+
+def save_provider_observation(run_id, case_id, expected_status):
+    if case_id != 'A3' or expected_status not in {'PASS', 'FAIL'}:
+        raise ValueError('Provider observation fields are invalid.')
+    with connection() as con:
+        con.execute('BEGIN IMMEDIATE')
+        run = con.execute('SELECT status,submission_state FROM runs WHERE id=?', (run_id,)).fetchone()
+        if run is None:
+            raise Missing('Run not found.')
+        if run['status'] != 'running' or run['submission_state'] != 'not_attempted':
+            raise Conflict('Provider availability can only be recorded before submission begins.')
+        con.execute('''INSERT OR IGNORE INTO provider_observations
+            (run_id,case_id,expected_status,observed_at) VALUES(?,?,?,?)''',
+            (run_id, case_id, expected_status, now()))
+        recorded = con.execute('SELECT case_id,expected_status FROM provider_observations WHERE run_id=?',
+                               (run_id,)).fetchone()
+        return {'run_id': run_id, 'case_id': recorded['case_id'],
+                'expected_status': recorded['expected_status']}
+
+def get_provider_observation(run_id):
+    with connection() as con:
+        row = con.execute('SELECT * FROM provider_observations WHERE run_id=?', (run_id,)).fetchone()
+    if row is None:
+        raise Missing('Provider observation not found.')
+    return dict(row)
 
 def resolve_ambiguous_submission(run_id, *, submitted):
     """Resolve only after manual simulator verification; never retries submission."""
@@ -332,6 +530,8 @@ def update_run(run_id, status, stage, error_code=None):
             or not bool(row['final_order_submitted'])
         ):
             raise Conflict('Completion requires persisted simulator submission confirmation.')
+        if (row['cancel_reason'] or row['stopped_at']) and row['status'] == 'running':
+            raise Conflict('Cancellation requested.')
         if row['status'] != 'running':
             if row['status'] == status and row['stage'] == stage and row['error_code'] == error_code:
                 return public_run(row)
@@ -340,7 +540,15 @@ def update_run(run_id, status, stage, error_code=None):
         con.execute('UPDATE runs SET status=?,stage=?,error_code=?,updated_at=?,finished_at=? WHERE id=?',
                     (status,stage,error_code,stamp,stamp if status in TERMINAL else None,run_id))
         row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
-    return public_run(row)
+        if status in TERMINAL or error_code == 'AMBIGUOUS_SUBMISSION':
+            con.execute('UPDATE runs SET stopped_at=? WHERE id=?', (stamp, run_id))
+            if error_code in {'NETWORK_ERROR','SERVER_ERROR'}:
+                journal.append(con, run_id, error_code.lower())
+            journal.append(con, run_id, 'stopped')
+            journal.append(con, run_id, 'result')
+        else:
+            journal.append(con, run_id, 'stage_started' if stage in journal.STAGES else 'progress')
+    return get_run(run_id)
 
 
 def register_run_worker(run_id, worker_id, worker_pid=None):
@@ -349,10 +557,10 @@ def register_run_worker(run_id, worker_id, worker_pid=None):
     stamp = now()
     with connection() as con:
         con.execute('BEGIN IMMEDIATE')
-        run = con.execute('SELECT status FROM runs WHERE id=?', (run_id,)).fetchone()
+        run = con.execute('SELECT status,cancel_reason,stopped_at FROM runs WHERE id=?', (run_id,)).fetchone()
         if run is None:
             raise Missing('Run not found.')
-        if run['status'] != 'running':
+        if run['status'] != 'running' or run['cancel_reason'] or run['stopped_at']:
             raise Conflict('A worker can only attach to an active run.')
         current = con.execute('SELECT * FROM run_workers WHERE run_id=?', (run_id,)).fetchone()
         if current and current['active'] and current['worker_id'] != worker_id:
@@ -446,6 +654,16 @@ def recover_stale_run(
         row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
         if row is None:
             raise Missing('Run not found.')
+        if row['status'] == 'CANCELLED_BY_USER':
+            active = con.execute('SELECT 1 FROM run_workers WHERE run_id=? AND active=1', (run_id,)).fetchone()
+            if (not worker_stopped or local_worker_active or active or outcome != 'not_submitted'
+                    or row['submission_state'] not in {'not_attempted', 'not_submitted'}):
+                raise Conflict('Confirm that the worker stopped and the simulator shows no submission.')
+            if not row['cancel_verified']:
+                con.execute("UPDATE runs SET cancel_verified=1, submission_state='not_submitted', updated_at=? WHERE id=?",
+                            (now(), run_id))
+                journal.append(con, run_id, 'recovery_verified')
+            return public_run(con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone())
         if _recovery_state_matches(row, outcome):
             return public_run(row)
         if row['status'] != 'running':
@@ -501,6 +719,7 @@ def recover_stale_run(
             'UPDATE run_workers SET active=0,heartbeat_at=? WHERE run_id=?',
             (stamp, run_id),
         )
+        journal.append(con, run_id, 'result')
         updated = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
     return public_run(updated)
 
@@ -508,6 +727,14 @@ def list_runs(limit=100, offset=0):
     with connection() as con:
         rows = con.execute('SELECT * FROM runs ORDER BY started_at DESC LIMIT ? OFFSET ?', (limit,offset)).fetchall()
     return [public_run(row) for row in rows]
+
+def get_run_order(run_id):
+    with connection() as con:
+        row = con.execute('SELECT * FROM runs WHERE id=?', (run_id,)).fetchone()
+        if row is None:
+            raise Missing('Run not found.')
+        return public_run(row, snapshot=True)['order']
+
 
 def get_run(run_id):
     with connection() as con:

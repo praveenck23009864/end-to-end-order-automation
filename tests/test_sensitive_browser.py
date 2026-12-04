@@ -8,6 +8,24 @@ import new
 import database as db
 
 
+def _authorized_submission_context(monkeypatch, page):
+    """Model the explicit local authorization and one-shot claim in UI tests."""
+    simulator = "https://lemon-forest-0915c3c1e.6.azurestaticapps.net/allconnect/"
+    monkeypatch.setenv("ALLCONNECT_AUTHORIZED_DEMO", "1")
+    monkeypatch.setattr(new, "URL", simulator)
+    monkeypatch.setattr(__import__("run_from_api"), "TIMEOUT_MS", 500)
+    page.route("**/*", lambda route: route.fulfill(body="<html></html>"))
+    page.goto(simulator)
+    monkeypatch.setattr(__import__("run_from_api"), "pause_for_review", lambda _message: True)
+    state = {"submission": "not_attempted"}
+    def claim(_run_id, expected, target):
+        assert state["submission"] == expected
+        state["submission"] = target
+    monkeypatch.setattr(db, "claim_submission_action", claim)
+    monkeypatch.setattr(db, "set_submission_state", lambda _run_id, value: state.update(submission=value))
+    return "synthetic-authorized-run"
+
+
 def test_customer5_sqlite_billing_data_reaches_payment_playwright_function(
     tmp_path, monkeypatch,
 ):
@@ -770,6 +788,7 @@ def test_authorization_requires_matching_statement_and_confirms_submission(monke
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
+            run_id = _authorized_submission_context(monkeypatch, page)
             page.set_content(f'''<p>{statement}</p>
                 <label><input type="checkbox" id="auth-read">Read</label>
                 <button id="submit">Submit Order</button>
@@ -777,13 +796,15 @@ def test_authorization_requires_matching_statement_and_confirms_submission(monke
             page.locator("#submit").evaluate(\
                 """el => { el.onclick = () => {
                     window.submits++;
-                    document.body.insertAdjacentHTML(
-                        'beforeend', \"<div role='status'>Thank you for your order</div>\"
-                    );
+                    document.body.insertAdjacentHTML('beforeend',
+                        \"<div role='status'>Thank you for your order</div>\" +
+                        \"<h2>Order Summary</h2><section>AVERY BROOKS ProviderXX 500 Mbps CHECKOUT_COMPLETED \" +
+                        \"<label><input type='checkbox'>Select</label></section>\");
                 }; }"""
             )
             run_from_api.complete_authorization(
-                page, {"First Name": "AVERY", "Last Name": "BROOKS"},
+                page, {"First Name": "AVERY", "Last Name": "BROOKS",
+                       "Provider": "ProviderXX", "Plan": "500 Mbps"}, run_id,
             )
             assert page.locator("#auth-read").is_checked()
             assert page.evaluate("window.submits") == 1
@@ -805,11 +826,13 @@ def test_order_summary_selects_payload_plan_before_place_order(monkeypatch):
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
+            run_id = _authorized_submission_context(monkeypatch, page)
             page.set_content('''
-                <section id="wanted">ProviderXX 500 Mbps (1-YEAR PRICING)
+                <h2>Order Summary</h2>
+                <section id="wanted"><p>AVERY BROOKS ProviderXX 500 Mbps (1-YEAR PRICING) CHECKOUT_COMPLETED</p>
                     <label><input id="wanted-check" type="checkbox"> Select</label>
                 </section>
-                <section id="other">ProviderXX 300 Mbps (1-YEAR PRICING)
+                <section id="other"><p>AVERY BROOKS ProviderXX 300 Mbps (1-YEAR PRICING) CHECKOUT_COMPLETED</p>
                     <label><input id="other-check" type="checkbox"> Select</label>
                 </section>
                 <button id="place">Place Order</button>
@@ -826,7 +849,9 @@ def test_order_summary_selects_payload_plan_before_place_order(monkeypatch):
                             <button id="submit">Submit Order</button>`;
                         document.querySelector('#submit').onclick = () => {
                             document.body.insertAdjacentHTML(
-                                'beforeend', '<div role="status">Thank you for your order</div>'
+                                'beforeend', '<div role="status">Thank you for your order</div>' +
+                                '<h2>Order Summary</h2><section>AVERY BROOKS ProviderXX 500 Mbps (1-YEAR PRICING) CHECKOUT_COMPLETED ' +
+                                '<label><input type="checkbox">Select</label></section>'
                             );
                         };
                     };
@@ -838,8 +863,10 @@ def test_order_summary_selects_payload_plan_before_place_order(monkeypatch):
                 {
                     "First Name": "AVERY",
                     "Last Name": "BROOKS",
+                    "Provider": "ProviderXX",
                     "Plan": "500 Mbps (1-YEAR PRICING)",
                 },
+                run_id,
             )
 
             assert page.evaluate("window.orderChecks") == [[True, False]]
@@ -888,11 +915,13 @@ def test_authorization_ambiguous_result_does_not_claim_success(monkeypatch):
         browser = playwright.chromium.launch(headless=True)
         try:
             page = browser.new_page()
+            run_id = _authorized_submission_context(monkeypatch, page)
             page.set_content(f'''<p>{statement}</p><label><input type="checkbox">Read</label>
                 <button>Submit Order</button>''')
             with pytest.raises(RuntimeError, match="outcome is ambiguous"):
                 run_from_api.complete_authorization(
-                    page, {"First Name": "AVERY", "Last Name": "BROOKS"},
+                    page, {"First Name": "AVERY", "Last Name": "BROOKS",
+                           "Provider": "ProviderXX", "Plan": "500 Mbps"}, run_id,
                 )
         finally:
             browser.close()

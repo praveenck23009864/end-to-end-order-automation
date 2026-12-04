@@ -88,6 +88,7 @@ def raw_order():
     order = {key: "" for key in new.BASIC_FIELDS}
     order.update({
         "First Name": "Demo", "Last Name": "Customer", "Zip": "12345",
+        "Call ID": "2025550100",
         "Address 1": "14 Sample Road", "City": "Schenectady", "State": "NY",
         "Dwelling Type": "House", "Own / Rent": "Own", "Moving?": "No",
         "Customer Type": "New", "Current Providers": [], "Provider": "ProviderXX",
@@ -136,6 +137,21 @@ def client(database, material):
     with TestClient(api.app) as client:
         client.headers["Authorization"] = "Bearer " + material["api_token"]
         yield client
+
+
+def _stub_recovery_controller(monkeypatch):
+    """Keep workflow unit tests independent of Playwright's worker plumbing."""
+    class Controller:
+        def __init__(self, page, order, run_id, sensitive):
+            self.page, self.order, self.run_id, self.sensitive = page, order, run_id, sensitive
+            self.network = None
+        def require_scope(self): pass
+        def attach(self): pass
+        def run_stage(self, _stage, action, _next_stage): action()
+        def close(self): pass
+    import error_recovery
+    monkeypatch.setattr(error_recovery, "Controller", Controller)
+    monkeypatch.setattr(run_from_api, "require_synthetic_order", lambda _order: None)
 
 
 def test_legacy_cipher_round_trip_is_not_used_for_order_storage(material, raw_order, legacy_protected):
@@ -470,6 +486,7 @@ def test_browser_crash_during_payment_persists_failure(database, protected, monk
     db.start_run("1", run_id)
     monkeypatch.setattr(run_from_api, "assert_non_sensitive_order", lambda *_: None)
     monkeypatch.setattr(new, "validate_order", lambda *_: None)
+    _stub_recovery_controller(monkeypatch)
 
     class Page:
         def set_default_timeout(self, _): pass
@@ -518,6 +535,7 @@ def test_database_failure_logs_original_and_status_write_errors(
     db.start_run("1", run_id)
     monkeypatch.setattr(run_from_api, "assert_non_sensitive_order", lambda *_: None)
     monkeypatch.setattr(new, "validate_order", lambda *_: None)
+    _stub_recovery_controller(monkeypatch)
 
     def fail_update(*args, **kwargs):
         raise sqlite3.OperationalError(
@@ -804,6 +822,9 @@ def test_api_worker_runs_payment_step_through_forward_and_completes(
     monkeypatch, database, raw_order, ez_enroll, capsys,
 ):
     order = safe_order(raw_order, "1")
+    _stub_recovery_controller(monkeypatch)
+    monkeypatch.setattr(run_from_api, "read_authorization", lambda *_: None)
+    monkeypatch.setattr(run_from_api, "place_order_and_confirm", lambda *_: None)
     order.update({
         "EZ Enroll": ez_enroll,
         "EZ Enroll Disclosure Read": True,

@@ -6,14 +6,20 @@ import pytest
 
 import api_client
 import run_from_api
+import recovery_cli
 
 
 def _prepare_runner(monkeypatch, *, test_case_id="A1", order_id="5"):
+    monkeypatch.setenv("ALLCONNECT_AUTHORIZED_DEMO", "1")
     monkeypatch.setattr(run_from_api, "check_automation_functions", lambda: None)
     monkeypatch.setattr(run_from_api, "require_private_browser_logging", lambda: None)
     monkeypatch.setattr(run_from_api, "get_api_token", lambda: None)
     monkeypatch.setattr(run_from_api.automation, "validate_order", lambda _: None)
     monkeypatch.setattr(run_from_api, "sample_payment_requested", lambda _: False)
+    # Isolate CLI preflight from the separate fresh-order/duplicate-recovery flow.
+    monkeypatch.setattr(run_from_api, "create_fresh_test_order",
+                        lambda source_id, order, _case: (str(source_id), order))
+    monkeypatch.setattr(recovery_cli, "attend", lambda _run_id: None)
     monkeypatch.setattr(api_client, "list_order_ids", lambda: [str(order_id)])
     monkeypatch.setattr(api_client, "load_order", lambda _: {
         "Customer ID": str(order_id), "EZ Enroll": "No", "Test Case ID": test_case_id,
@@ -85,15 +91,13 @@ def test_cancelled_collection_closes_only_the_new_run(monkeypatch):
         run_from_api, "collect_sensitive_payload",
         lambda **_: (_ for _ in ()).throw(KeyboardInterrupt()),
     )
-    progress = []
-    monkeypatch.setattr(api_client, "progress", lambda *args: progress.append(args))
+    cancellations = []
+    monkeypatch.setattr(api_client, "cancel_run", lambda *args: cancellations.append(args))
 
     with pytest.raises(SystemExit, match="Sensitive input cancelled"):
         run_from_api.main()
 
-    assert progress == [(
-        "new-run-id", "cancelled", "manual recovery", "interrupted",
-    )]
+    assert cancellations == [("new-run-id", "interrupt")]
 
 
 def test_begin_run_conflict_stops_before_sensitive_collection(monkeypatch):

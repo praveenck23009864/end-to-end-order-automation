@@ -16,6 +16,7 @@ import re
 from urllib.parse import urlparse
 import json
 from playwright.sync_api import Error, expect, sync_playwright
+from error_recovery import operator_input
 from sensitive_data import (
     SensitiveDataError,
     assert_non_sensitive_order,
@@ -28,6 +29,148 @@ from urllib.parse import urlparse
 
 class BrowserWorkflowError(RuntimeError):
     """Safe browser interaction or workflow validation failure."""
+
+
+class ProviderSelectionCancelled(BrowserWorkflowError):
+    """Operator cancelled provider or plan recovery."""
+
+
+class ProviderCheckoutUnsupported(BrowserWorkflowError):
+    """The selected provider has no implemented checkout workflow."""
+
+
+SUPPORTED_CHECKOUT_PROVIDERS = {"providerxx"}
+PROVIDER_ID_NAMES = {"15501641": "ProviderXX", "15506401": "ProviderVZ"}
+
+
+def _provider_event(page, status, *, options=None, selected=None, differences=None, screenshot_ref=None):
+    run_id = getattr(page, "_run_id", None)
+    if not run_id:
+        return
+    from run_events import hub
+    event = {"type": "provider_selection", "status": status,
+             "stage": "selecting internet offer"}
+    if options is not None:
+        fields = ("provider", "provider_id", "plan", "speed", "price", "prices", "availability")
+        event["options"] = [
+            {key: item[key] for key in fields if key in item}
+            for item in options[:50] if isinstance(item, dict)
+        ]
+    if selected is not None:
+        fields = ("provider", "provider_id", "plan", "speed", "price", "availability")
+        event["selected"] = {key: selected[key] for key in fields if key in selected}
+    if differences is not None:
+        event["differences"] = differences
+    if screenshot_ref:
+        event["screenshot_ref"] = screenshot_ref
+    hub.publish(run_id, event)
+
+
+def extract_available_plans(page):
+    """Read only displayed product-card metadata; never inspect form values."""
+    cards = page.locator(".syncbdlmain:visible").evaluate_all("""cards => cards.map(card => {
+      const title = card.querySelector('.productTitle');
+      const visible = e => { const r=e.getBoundingClientRect(),s=getComputedStyle(e); return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'; };
+      const text = (card.innerText || '').replace(/\\s+/g,' ').trim().slice(0,1200);
+      const images = [...card.querySelectorAll('img[alt],img[title]')];
+      const ids = images.map(i => (i.getAttribute('alt') || i.getAttribute('title') || '').trim()).filter(Boolean);
+      const providerAttr = card.getAttribute('data-provider') || card.getAttribute('data-provider-name') || '';
+      const providerNames = ['ProviderXX','ProviderVZ','ProviderOP ST','ProviderAT IG','ProviderTM IG','ProviderVZ 5G','Others'];
+      const providerText = [providerAttr,...ids,text].join(' ').toLowerCase();
+      const providerName = providerNames.find(name => providerText.includes(name.toLowerCase())) || '';
+      const priceNode = [...card.querySelectorAll('[class*=price],[id*=price]')].find(visible);
+      const prices = (priceNode?.innerText || text).match(/\\$\\s*\\d+(?:,\\d{3})*(?:\\.\\d{2})?/g) || [];
+      const all = [title?.innerText || '', text, ...ids].join(' ');
+      const speed = all.match(/\\b\\d+(?:\\.\\d+)?\\s*(?:Mbps|Gbps|Gigabit(?:\\s+Connection)?|Gig)\\b/i);
+      const state = /out of stock|not available|unavailable|sold out/i.test(text) ? 'Unavailable'
+        : /call for pricing/i.test(text) ? 'Call for pricing'
+        : /\\bavailable\\b/i.test(text) ? 'Available' : 'Available';
+      return {plan:(title?.innerText || '').replace(/\\s+/g,' ').trim().slice(0,160),
+        provider_id:(card.getAttribute('data-provider-id') || ids.find(x => /^\\d{4,}$/.test(x)) || ids.find(x => /^[A-Za-z0-9_-]{1,64}$/.test(x)) || '').slice(0,64),
+        provider:(providerAttr || providerName).slice(0,100), speed:speed ? speed[0].replace(/\\s+/g,' ') : '',
+        price:prices.length ? prices[0].replace(/\\s/g,'') : '', prices:prices.map(x=>x.replace(/\\s/g,'')), availability:state, text};
+    }).filter(x => x.plan)""")
+    for item in cards:
+        if not item.get("provider"):
+            item["provider"] = PROVIDER_ID_NAMES.get(item.get("provider_id"), "Provider ID " + (item.get("provider_id") or "unknown"))
+        item["provider"] = str(item["provider"])[:100]
+    return cards
+
+
+def _eligible_plans(options):
+    return [item for item in options if item.get("availability") == "Available" and item.get("price")]
+
+
+def _price_decimal(value):
+    try:
+        return Decimal(str(value).replace("$", "").replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _replacement_differences(original, selection):
+    differences = []
+    for key, label in (("provider", "Provider"), ("plan", "Plan")):
+        old = str(original.get(key, ""))
+        new_value = str(selection.get(key, ""))
+        if old.casefold() != new_value.casefold():
+            differences.append(f"{label}: {old} -> {new_value}")
+    old_price, new_price = _price_decimal(original.get("price")), _price_decimal(selection.get("price"))
+    if old_price is None or new_price is None or old_price != new_price:
+        differences.append(f"Price: ${old_price:.2f}" if old_price is not None else "Original price: unknown")
+        differences[-1] += f" -> ${new_price:.2f}" if new_price is not None else " -> unknown"
+    old_speed = re.search(r"\d+(?:\.\d+)?\s*(?:Mbps|Gbps|Gigabit)", str(original.get("plan", "")), re.I)
+    new_speed = re.search(r"\d+(?:\.\d+)?\s*(?:Mbps|Gbps|Gigabit)", str(selection.get("plan", "")), re.I)
+    a, b = old_speed[0] if old_speed else "unspecified", new_speed[0] if new_speed else "unspecified"
+    if a.casefold() != b.casefold():
+        differences.append(f"Speed: {a} -> {b}")
+    return differences
+
+
+def choose_available_plan(options, original, *, input_fn=None, output_fn=print):
+    """Numbered, cancellable operator choice with explicit price confirmation."""
+    input_fn = input if input_fn is None else input_fn
+    eligible = _eligible_plans(options)
+    if not eligible:
+        raise BrowserWorkflowError("No priced, available plans were found in the simulator.")
+    output_fn("Available internet plans:")
+    for index, item in enumerate(eligible, 1):
+        prices = item.get("prices") or [item["price"]]
+        price_label = ", ".join(prices[:10])
+        output_fn(f"{index}. {item['provider']} | {item['plan']} | {item.get('speed') or 'speed not listed'} | {price_label} | {item['availability']}")
+    while True:
+        answer = input_fn("Select plan number, or C to cancel: ").strip()
+        if answer.casefold() in {"c", "cancel", "q", "quit"}:
+            raise ProviderSelectionCancelled("Provider or plan recovery cancelled by operator.")
+        if answer.isdecimal() and 1 <= int(answer) <= len(eligible):
+            selected = dict(eligible[int(answer) - 1])
+            break
+        output_fn("Invalid selection. Enter a listed number or C to cancel.")
+    differences = _replacement_differences(original, selected)
+    output_fn("Selected replacement:")
+    output_fn(f"Provider: {selected['provider']}")
+    output_fn(f"Plan: {selected['plan']}")
+    output_fn(f"Price: {selected['price']}" + (f" (other displayed prices: {', '.join(selected['prices'][1:10])})" if len(selected.get("prices", [])) > 1 else ""))
+    output_fn("Differences from original order: " + ("; ".join(differences) if differences else "No provider, plan or price difference; duplicate card selected."))
+    if input_fn("Confirm this replacement? Type YES to confirm, or anything else to cancel: ").strip().casefold() != "yes":
+        raise ProviderSelectionCancelled("Provider or plan replacement was not confirmed.")
+    return selected, differences
+
+
+def capture_provider_options_screenshot(page):
+    require_private_browser_logging()
+    case = str(getattr(page, "_test_case_id", "A3"))
+    if not re.fullmatch(r"[APICKTS][0-9]{1,2}", case):
+        case = "A3"
+    target = BASE_DIR / "reports" / f"{case}-error-{time.time_ns()}.png"
+    target.parent.mkdir(exist_ok=True)
+    page.screenshot(path=str(target), timeout=10_000,
+                    mask=[frame.locator("input,textarea,[contenteditable=true]") for frame in page.frames])
+    run_id = getattr(page, "_run_id", None)
+    if run_id:
+        from run_events import hub
+        hub.register_screenshot(run_id, target.name)
+    return target
 
 
 def _write_popup_dom_diagnostic(page):
@@ -279,13 +422,98 @@ def validate_order(order, *, allow_plaintext=False):
         )
 
 
-def click_forward(scope):
-    button = scope.get_by_role("button", name="Forward >", exact=True).filter(
-        visible=True
-    )
-    expect(button).to_be_visible(timeout=TIMEOUT_MS)
-    expect(button).to_be_enabled()
-    button.click()
+NAVIGATION_BUTTON = re.compile(r"^\s*(?:Forward|Continue|Next)\s*>?\s*$", re.I)
+MANUAL_NAVIGATION_MESSAGE = "Navigation button changed or unavailable. Please click the correct navigation button in Chromium."
+
+
+def _navigation_event(page, status, stage):
+    run_id = getattr(page, "_run_id", None)
+    if not run_id:
+        return
+    from run_events import hub
+    event = {"type": "progress" if status == "resumed" else "navigation",
+             "status": "running" if status == "resumed" else status,
+             "navigation_status": status, "stage": stage}
+    hub.publish(run_id, event)
+
+
+def navigate_safely(page, scope, expected_next, stage="checkout", *, defer_auto_verification=False):
+    """Click a unique enabled safe navigation button or hand off to the operator."""
+    from error_recovery import ACTIVE, collect_messages, has_active_modal
+
+    controller = ACTIVE.get()
+    if has_active_modal(page):
+        if controller is not None:
+            messages = collect_messages(page)
+            controller.recover(
+                controller.stage, controller.next_stage,
+                RuntimeError(f"A blocking modal intercepted navigation during {stage}."),
+                messages or [f"Blocking modal or overlay detected during {stage} navigation."],
+            )
+            return True
+        raise BrowserWorkflowError(f"A blocking modal or overlay prevents {stage} navigation.")
+
+    def recover_navigation(error):
+        if controller is None:
+            return False
+        messages = collect_messages(page)
+        controller.recover(
+            controller.stage, controller.next_stage, error,
+            messages or [f"Navigation control could not be activated during {stage}: {type(error).__name__}"],
+        )
+        return True
+
+    locators = []
+    if scope is page:
+        for frame in page.frames:
+            try:
+                found = frame.get_by_role("button", name=NAVIGATION_BUTTON).filter(visible=True)
+                if found.count():
+                    locators.append((found, found.count()))
+            except Error:
+                continue
+    else:
+        found = scope.get_by_role("button", name=NAVIGATION_BUTTON).filter(visible=True)
+        if found.count():
+            locators.append((found, found.count()))
+    count = sum(n for _, n in locators)
+    selected = locators[0][0].first if count == 1 and locators[0][0].first.is_enabled() else None
+    if selected is not None:
+        try:
+            click_timeout = max(TIMEOUT_MS, 5000)
+            selected.click(timeout=click_timeout, trial=True)
+            if not selected.is_visible() or not selected.is_enabled():
+                raise Error("Navigation control changed before click.")
+            selected.click(timeout=click_timeout)
+        except Error as error:
+            if recover_navigation(error):
+                return True
+            raise
+        if defer_auto_verification:
+            return False
+    else:
+        error = BrowserWorkflowError(
+            f"Navigation control was missing, disabled or ambiguous during {stage}."
+        )
+        if recover_navigation(error):
+            return True
+        _navigation_event(page, "warning", stage)
+        _navigation_event(page, "manual_intervention", stage)
+        print(MANUAL_NAVIGATION_MESSAGE, flush=True)
+        operator_input("Press Enter after completing manual navigation: ")
+    deadline = time.monotonic() + TIMEOUT_MS / 1000
+    while time.monotonic() < deadline:
+        try:
+            ready = expected_next() if callable(expected_next) else expected_next.is_visible()
+        except Error:
+            ready = False
+        if ready:
+            break
+        page.wait_for_timeout(200)
+    else:
+        _navigation_event(page, "warning", stage)
+        raise BrowserWorkflowError(f"Expected next page was not detected after {stage} navigation.")
+    _navigation_event(page, "resumed", stage)
 
 
 def _click_installation_forward(page):
@@ -314,10 +542,7 @@ def _click_installation_forward(page):
 
 
 def pause_for_review(message):
-    try:
-        input(message)
-    except (EOFError, KeyboardInterrupt):
-        pass
+    operator_input(message)
 
 
 def exact_text(value):
@@ -335,12 +560,6 @@ def control(page, label):
     return page.get_by_role("textbox", name=label, exact=True)
 
 
-def forward_button(page):
-    return page.get_by_role("button", name=re.compile(r"^forward\s*>?$", re.I)).filter(
-        visible=True
-    )
-
-
 def human_fill(field, value: str) -> None:
     expect(field).to_be_editable()
     if "--fast" in sys.argv:
@@ -354,15 +573,57 @@ def human_fill(field, value: str) -> None:
         field.press_sequentially(character)
 
 
+def _verify_basic_address(page, value, *, fill=False):
+    """Replace atomically and re-resolve the locator after reactive DOM updates."""
+    for attempt in range(3):
+        try:
+            field = control(page, "Address 1")
+            expect(field).to_have_count(1, timeout=5000)
+            expect(field).to_be_visible(timeout=5000)
+            expect(field).to_be_enabled(timeout=5000)
+            expect(field).to_be_editable(timeout=5000)
+            if fill or attempt or field.input_value() != value:
+                field.fill("", timeout=5000)
+                expect(control(page, "Address 1")).to_have_value("", timeout=1000)
+                control(page, "Address 1").fill(value, timeout=5000)
+            expect(control(page, "Address 1")).to_have_value(value, timeout=1000)
+            # Dismiss suggestions without accepting one; blur commits controlled inputs.
+            control(page, "Address 1").press("Escape", timeout=5000)
+            control(page, "Address 1").press("Tab", timeout=5000)
+            for _ in range(3):
+                page.wait_for_timeout(100)
+                expect(control(page, "Address 1")).to_have_value(value, timeout=1000)
+            return
+        except (AssertionError, Error):
+            continue
+    screenshot = "unavailable"
+    try:
+        target = BASE_DIR / "reports" / f"basic-address-error-{time.time_ns()}.png"
+        target.parent.mkdir(exist_ok=True)
+        page.screenshot(path=str(target), timeout=5000, mask=[
+            frame.locator("input,textarea,select,[contenteditable=true],[role=listbox],.pac-container")
+            for frame in page.frames
+        ])
+        screenshot = target.name
+    except Exception:
+        pass
+    raise BrowserWorkflowError(
+        f"Basic Information field 'Address 1' (address1) failed validation after 3 attempts; "
+        f"sanitized screenshot: {screenshot}."
+    ) from None
+
+
 def fill_basic_information(page, order, *, expect_advance=True):
     zip_search = page.locator("#ssZipCode:visible")
     expect(zip_search).to_be_editable(timeout=30_000)
     human_fill(zip_search, order["Zip"])
     zip_search.press("Tab")
-    expect(control(page, "Address 1")).to_be_editable(timeout=30_000)
 
     for label in BASIC_FIELDS:
         field, value = control(page, label), order[label]
+        if label == "Address 1":
+            _verify_basic_address(page, value, fill=True)
+            continue
         expect(field).to_have_count(1)
         if field.input_value() == value:
             continue
@@ -394,9 +655,14 @@ def fill_basic_information(page, order, *, expect_advance=True):
         field.press("Tab")
         expect(field).to_have_value(move_date)
 
+    _verify_basic_address(page, order["Address 1"])
     for label in BASIC_FIELDS:
         expect(control(page, label)).to_have_value(order[label])
-    forward_button(page).click()
+    navigate_safely(
+        page, page,
+        lambda: (not expect_advance) or zip_search.count() == 0,
+        "Basic Information",
+    )
     if not expect_advance:
         return
     expect(zip_search).to_be_hidden(timeout=30_000)
@@ -412,11 +678,17 @@ def confirm_address(page):
         .filter(visible=True)
     )
     if ready.count() == 0 and detect_a1_address_not_found(page):
+        # A1 is an expected address-resolution checkpoint, but the suggestion
+        # panel must be reviewed through the same operator-confirmed path as
+        # every other modal. Never treat its presence as successful navigation.
+        from error_recovery import ACTIVE
+        if ACTIVE.get() is None:
+            raise BrowserWorkflowError("A1 address suggestions require operator review through the recovery controller.")
+        navigate_safely(page, page, lambda: ready.count() == 1, "Address Match")
         return
     expect(ready).to_have_count(1, timeout=30_000)
     expect(ready).to_be_visible()
-    forward_button(page).click()
-    expect(ready).to_be_hidden(timeout=30_000)
+    navigate_safely(page, page, lambda: ready.count() == 0, "Address Match")
     print("PASS: Address matched; clicked Forward.")
 
 
@@ -432,18 +704,27 @@ def detect_a1_address_not_found(page):
         for frame in page.frames:
             try:
                 dialog_text = frame.locator("body").inner_text(timeout=2000)
-
-                if re.search(r"Address Not Matched", dialog_text, re.IGNORECASE):
-                    suggestions = frame.get_by_role("button",
-                        name=re.compile(r"\b99901\b", re.IGNORECASE)
-                    )
-
-                    if suggestions.filter(visible=True).count() >= 1:
+                zip_code = str(getattr(page, "_order_zip", ""))
+                if not zip_code:
+                    field = frame.locator('#ssZipCode:visible, input[name*="zip" i]:visible').first
+                    if field.count():
+                        zip_code = field.input_value()
+                if re.search(r"Address Not Matched|couldn't match this address|did you mean", dialog_text, re.IGNORECASE):
+                    controls = frame.locator('button,a[href],[role="button"],[role="option"],[role="listitem"],[onclick],li[tabindex],.ui-menu-item,.pac-item,[data-suggestion]')
+                    matched = False
+                    for index in range(controls.count()):
+                        option = controls.nth(index)
+                        text = option.evaluate("e => e.innerText || e.getAttribute('aria-label') || e.value || ''")
+                        if zip_code and option.is_visible() and zip_code in text:
+                            matched = True
+                            break
+                    if matched:
+                        page._a1_suggestions_verified = True
                         print(
                             "EXPECTED RESULT: "
                             "Address not found; suggestions displayed",
                             flush=True,
-                        )
+                    )
                         return True
 
             except Exception:
@@ -535,28 +816,42 @@ def qualify_customer(page, order):
             boxes.nth(index).set_checked(wanted)
             expect(boxes.nth(index)).to_be_checked(checked=wanted)
 
-    forward = page.get_by_role("button", name="Forward >", exact=True).filter(
-        visible=True
-    )
-
-    expect(forward).to_be_enabled()
-    forward.click()
-
-    expect(page.locator("#content_header .pageTitle")).to_have_text(
-        "Recommendations", timeout=30_000
-    )
+    next_stage = page.locator("#content_header .pageTitle").filter(has_text=exact_text("Recommendations"))
+    navigate_safely(page, page, lambda: next_stage.count() == 1 and next_stage.is_visible(), "Customer Qualification")
 
 
 def check_provider_availability(page, order):
-    row = page.locator("#rts_widget_content tr").filter(
-        has=page.get_by_role("cell", name=order["Provider"], exact=True)
-    )
+    rows = page.locator("#rts_widget_content tr:visible")
+    try:
+        observed = rows.all_inner_texts()
+    except Error:
+        observed = []
+    provider_pattern = re.compile(r"^\s*" + re.escape(order["Provider"]) + r"\b", re.I)
+    matches = [" ".join(row.split()) for row in observed if provider_pattern.search(row)]
+    available = any(re.search(r"\bavailable\b", row, re.I)
+                    and not re.search(r"not available|unavailable", row, re.I)
+                    for row in matches)
+    if not available:
+        setattr(page, "_requested_provider_unavailable", True)
+        case = str(order.get("Test Case ID", ""))
+        status = "expected_unavailability_detected" if case == "A3" else "provider_unavailable"
+        _provider_event(page, status)
+        print(f"{order['Provider']} is unavailable in recommendations; inspecting displayed internet plans.", flush=True)
+    else:
+        case = str(order.get("Test Case ID", ""))
+        print(f"PASS: {order['Provider']} is Available.")
 
-    expect(row).to_have_count(1, timeout=30_000)
-    expect(row.locator("td").nth(1)).to_have_text(
-        exact_text("Available"), timeout=60_000
-    )
-    print(f"PASS: {order['Provider']} is Available.")
+    if str(order.get("Test Case ID", "")) == "A3":
+        expected_status = "PASS" if not available else "FAIL"
+        setattr(page, "_a3_expected_provider_status", expected_status)
+        active_run = getattr(page, "_run_id", None)
+        if active_run:
+            import api_client
+            api_client.record_provider_observation(active_run, case_id="A3", expected_status=expected_status)
+        _provider_event(page, "expected_result_recorded", selected={
+            "provider": order["Provider"], "plan": "", "price": "",
+            "availability": "Unavailable" if not available else "Available",
+        }, differences=["A3 expected ProviderXX unavailability: " + expected_status])
 
     open_internet_catalog(page)
 
@@ -576,28 +871,96 @@ def open_internet_catalog(page):
     print("Internet plans page opened.")
 
 
-def select_internet_offer(page, order, *, before_checkout=None):
-    title = page.locator(".productTitle").filter(has_text=exact_text(order["Plan"]))
-
-    card = page.locator(".syncbdlmain").filter(has=title).filter(visible=True)
-
-    provider_id = order.get("Provider ID")
+def select_internet_offer(page, order, *, before_checkout=None, run_id=None):
+    options = extract_available_plans(page)
+    if not options:
+        screenshot = capture_provider_options_screenshot(page)
+        _provider_event(page, "options_unavailable", options=[], screenshot_ref=screenshot.name)
+        print(f"No internet plans found. Review screenshot: {screenshot}", flush=True)
+        raise BrowserWorkflowError("No internet plans were found in the live simulator DOM.")
+    provider_id = str(order.get("Provider ID", ""))
     if not provider_id:
         raise ValueError("Add the selected provider's Provider ID to ORDERS.")
+    original = {"provider": order.get("Provider", ""), "plan": order.get("Plan", ""),
+                "price": order.get("Base Price", "")}
+    eligible = _eligible_plans(options)
+    exact = [item for item in eligible
+             if item.get("provider_id") == provider_id
+             and item.get("plan", "").casefold() == str(order["Plan"]).casefold()]
+    expected_price = _price_decimal(order.get("Base Price"))
+    exact_price = _price_decimal(exact[0].get("price")) if len(exact) == 1 else None
+    needs_choice = len(exact) != 1 or expected_price is None or exact_price != expected_price
+    screenshot = None
+    selected = exact[0] if len(exact) == 1 else None
+    differences = []
+    active_run = run_id or getattr(page, "_run_id", None)
+    if needs_choice:
+        if not active_run:
+            raise BrowserWorkflowError("A confirmed replacement requires an active authenticated run.")
+        screenshot = capture_provider_options_screenshot(page)
+        print(f"Plan options screenshot: {screenshot}", flush=True)
+        _provider_event(page, "options_available", options=options, screenshot_ref=screenshot.name)
+        _provider_event(page, "selection_required", options=options, screenshot_ref=screenshot.name)
+        try:
+            selected, differences = choose_available_plan(options, original, input_fn=operator_input)
+        except ProviderSelectionCancelled:
+            _provider_event(page, "cancelled", options=options, screenshot_ref=screenshot.name)
+            raise
+        _provider_event(page, "operator_selected", selected=selected, differences=differences,
+                        screenshot_ref=screenshot.name)
 
-    card = card.filter(has=page.get_by_alt_text(str(provider_id), exact=True))
-    expect(card).to_have_count(1, timeout=30_000)
+    if selected is None:
+        raise BrowserWorkflowError("The requested provider or plan is not available.")
+    provider_key = str(selected.get("provider", "")).casefold()
+    replacement = needs_choice
+    if provider_key not in SUPPORTED_CHECKOUT_PROVIDERS:
+        if replacement:
+            import api_client
+            api_client.record_plan_replacement(
+                active_run, provider=selected["provider"], provider_id=selected["provider_id"],
+                plan=selected["plan"], price=selected["price"], confirmed=True,
+            )
+        _provider_event(page, "blocked", selected=selected, differences=differences,
+                        screenshot_ref=screenshot.name if screenshot else None)
+        print(f"BLOCKED: {selected['provider']} checkout is unsupported by this workflow.", flush=True)
+        raise ProviderCheckoutUnsupported(
+            f"BLOCKED: {selected['provider']} is selected, but this workflow only supports ProviderXX checkout."
+        )
 
+    card_index = next((i for i, item in enumerate(options) if item is selected or item == selected), None)
+    if card_index is None:
+        raise BrowserWorkflowError("Selected plan no longer matches the live simulator DOM.")
+    card = page.locator(".syncbdlmain:visible").nth(card_index)
     card.get_by_role("button", name="View Details", exact=True).click()
 
-    expect(page.locator("#product_name:visible")).to_have_text(
-        exact_text(order["Plan"]), timeout=30_000
-    )
+    detail_name = page.locator("#product_name:visible")
+    expect(detail_name).to_be_visible(timeout=30_000)
+    actual_plan = " ".join(detail_name.inner_text().split())
+    actual_price_text = page.locator("#product_basePriceInfo:visible").inner_text(timeout=15_000)
+    match = re.search(r"\$\s*([0-9][0-9,]*(?:\.\d{2})?)", actual_price_text)
+    actual_price = match[1].replace(",", "") if match else ""
+    if not actual_price or _price_decimal(actual_price) is None:
+        raise BrowserWorkflowError("The selected plan detail page does not show a confirmable price.")
+    if actual_plan.casefold() != selected["plan"].casefold() or _price_decimal(actual_price) != _price_decimal(selected["price"]):
+        if not active_run:
+            raise BrowserWorkflowError("A changed detail-page plan or price requires an active authenticated run.")
+        updated = dict(selected, plan=actual_plan, price=actual_price or "unknown")
+        deltas = _replacement_differences(original, updated)
+        print(f"Detail page provider: {updated['provider']}\nDetail page plan: {updated['plan']}\nDetail page price: {updated['price']}", flush=True)
+        print("Differences from original order: " + ("; ".join(deltas) if deltas else "none"), flush=True)
+        if operator_input("Confirm the displayed detail page plan and price? Type YES to continue: ").strip().casefold() != "yes":
+            _provider_event(page, "cancelled", selected=updated, differences=deltas)
+            raise ProviderSelectionCancelled("Changed plan details were not confirmed.")
+        selected, differences, replacement = updated, deltas, True
 
-    expect(page.locator("#product_basePriceInfo:visible")).to_have_text(
-        f'${Decimal(order["Base Price"]):.2f}',
-        timeout=15_000,
-    )
+    if replacement:
+        import api_client
+        api_client.record_plan_replacement(
+            active_run, provider=selected["provider"], provider_id=selected["provider_id"],
+            plan=selected["plan"], price=selected["price"], confirmed=True,
+        )
+        order.update({"Provider": selected["provider"], "Provider ID": selected["provider_id"],
+                      "Plan": selected["plan"], "Base Price": str(_price_decimal(selected["price"]))})
 
     checkout = page.get_by_role(
         "button",
@@ -611,6 +974,9 @@ def select_internet_offer(page, order, *, before_checkout=None):
     checkout.click()
 
     expect(page.locator("#checkoutContent")).to_be_visible(timeout=30_000)
+    if replacement:
+        _provider_event(page, "resumed", selected=selected, differences=differences,
+                        screenshot_ref=screenshot.name if screenshot else None)
 
 
 def product_section(page, heading):
@@ -662,7 +1028,8 @@ def customize_products(page, order):
 
         print(f"{key}: {requested}")
 
-    click_forward(checkout)
+    next_stage = checkout.get_by_text(re.compile(r"Broadband Fact Labels", re.I)).filter(visible=True)
+    navigate_safely(page, checkout, next_stage, "Product Customization")
 
 
 def set_broadband_labels(page, requested=False):
@@ -771,7 +1138,8 @@ def customize_equipment(page, order):
         # Leave the optional service unselected.
         expect(streaming).not_to_be_checked()
 
-    click_forward(checkout)
+    next_stage = checkout.get_by_text("Account Holder Qualification:", exact=True).filter(visible=True)
+    navigate_safely(page, checkout, next_stage, "Equipment Selection")
 
     expect(
         checkout.get_by_text("Account Holder Qualification:", exact=True)
@@ -934,7 +1302,11 @@ def qualify_account_holder(page, order):
             raise SensitiveDataError(
                 f"Account Holder Qualification: {label} is no longer selected."
             )
-    click_forward(checkout)
+    next_stage = checkout.get_by_text("Installation and Payment:", exact=True).filter(visible=True)
+    verified = navigate_safely(
+        page, checkout, next_stage, "Account Holder Qualification",
+        defer_auto_verification=True,
+    )
 
     try:
         expect(
@@ -962,6 +1334,9 @@ def qualify_account_holder(page, order):
             + diagnostics
             + ". Review the simulator validation messages."
         ) from None
+
+    if not verified:
+        _navigation_event(page, "resumed", "Account Holder Qualification")
 
     print(
         "PASS: Account Holder Qualification completed; "
@@ -1012,9 +1387,7 @@ def fill_sensitive_field(field, value, label):
 
 def _log_payment_state(page, stage):
     """Print value-free checkout state for payment-flow diagnosis."""
-    parsed = urlparse(page.url)
-    safe_page_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-    print(f"PAYMENT DIAGNOSTIC [{stage}]: page_url={safe_page_url}", flush=True)
+    print(f"PAYMENT DIAGNOSTIC [{stage}]", flush=True)
     heading_allowlist = re.compile(
         r"^(?:ProviderXX Checkout|Installation and Payment|Select Installation Type|"
         r"CREDIT CHECK|ORDER QUALIFICATION STATUS|PAYMENT INFORMATION|ORDER SUMMARY)$",
@@ -1035,8 +1408,6 @@ def _log_payment_state(page, stage):
         "order_summary": re.compile(r"^ORDER SUMMARY$", re.I),
     }
     for index, frame in enumerate(page.frames):
-        frame_url = urlparse(frame.url)
-        safe_frame_url = f"{frame_url.scheme}://{frame_url.netloc}{frame_url.path}"
         try:
             headings = []
             for heading in frame.locator("h1,h2,h3,h4").all_inner_texts():
@@ -1061,14 +1432,13 @@ def _log_payment_state(page, stage):
             ).count()
             print(
                 f"PAYMENT DIAGNOSTIC [{stage}]: frame={index} "
-                f"name={frame.name!r} url={safe_frame_url} "
                 f"headings={headings!r} controls={observations}",
                 flush=True,
             )
         except Error:
             print(
                 f"PAYMENT DIAGNOSTIC [{stage}]: frame={index} "
-                f"name={frame.name!r} url={safe_frame_url} state=unavailable",
+                "state=unavailable",
                 flush=True,
             )
 

@@ -35,32 +35,20 @@ def validate_sensitive_payload(payload, *, payment_required=True):
         "expiration_year",
     )
 
-    # EZ Enroll = No: SSN and DOB only.
+    # Identity is required for every order; payment data is collected only
+    # for workflows whose protected authorization path requires payment.
+    ssn = payload["ssn"].replace("-", "")
+    if not re.fullmatch(r"[0-9]{9}", ssn):
+        raise SensitivePayloadError("Sensitive identity values are invalid.")
+    try:
+        date.fromisoformat(payload["dob"])
+    except ValueError:
+        raise SensitivePayloadError("Sensitive identity values are invalid.") from None
+
     if not payment_required:
-        ssn = payload["ssn"].replace("-", "")
-
-        if not re.fullmatch(r"[0-9]{9}", ssn):
-            raise SensitivePayloadError("Sensitive identity values are invalid.")
-
-        try:
-            date.fromisoformat(payload["dob"])
-        except ValueError:
-            raise SensitivePayloadError(
-                "Sensitive identity values are invalid."
-            ) from None
-
         if any(payload[key] for key in payment_fields):
-            raise SensitivePayloadError(
-                "Unexpected payment fields were supplied."
-            )
-
+            raise SensitivePayloadError("Unexpected payment fields were supplied.")
         return payload
-
-    # EZ Enroll = Yes: Card details only.
-    if payload["ssn"] or payload["dob"]:
-        raise SensitivePayloadError(
-            "Unexpected identity fields were supplied."
-        )
 
     if payload["card_type"] not in {
         "Visa", "MasterCard", "American Express", "Discover"

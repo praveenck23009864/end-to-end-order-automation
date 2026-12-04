@@ -24,6 +24,10 @@ def build_report(runs, orders, *, now=None):
             run.get("status") == "running" and stale and not worker_active
             and submission not in {"confirmed", "ambiguous", "unknown", "attempting"}
         )
+        if run.get("status") == "CANCELLED_BY_USER":
+            if run.get("cancel_verified"):
+                continue
+            eligible = not worker_active
         report.append({
             **run,
             "test_case_id": order.get("Test Case ID", "unknown"),
@@ -35,7 +39,7 @@ def build_report(runs, orders, *, now=None):
 
 
 def load_report():
-    runs = api_client.list_runs(status="running")
+    runs = [r for r in api_client.list_runs() if r["status"] in {"running", "CANCELLED_BY_USER"}]
     orders = {str(order_id): api_client.load_order(order_id)
               for order_id in api_client.list_order_ids()}
     return build_report(runs, orders)
@@ -44,9 +48,9 @@ def load_report():
 def main(*, reader=input, writer=print):
     report = load_report()
     if not report:
-        writer("There are no running records to review.")
+        writer("There are no runs awaiting review.")
         return
-    writer("Running records (read only; recovery is per-run):")
+    writer("Runs available for review:")
     for index, run in enumerate(report, 1):
         worker = run.get("worker") or {}
         writer(

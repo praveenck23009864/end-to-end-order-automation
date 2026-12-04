@@ -108,10 +108,31 @@ def get_run(run_id):
     return request("GET", "/runs/" + quote(run_id, safe=""))
 
 
-def submit_correction(run_id, request_id, *, value=None, jwe=None):
-    body = {"request_id": request_id}
-    body["jwe" if jwe is not None else "value"] = jwe if jwe is not None else value
+def submit_correction(run_id, request_id, *, value=None, confirmed=False):
+    body = {"request_id": request_id, 'value': value, 'confirmed': confirmed}
     return request("POST", "/runs/" + quote(run_id, safe="") + "/correction", body)
+
+
+def get_intervention(run_id):
+    return request('GET', '/runs/' + quote(run_id, safe='') + '/intervention')
+
+
+def record_plan_replacement(run_id, *, provider, provider_id, plan, price, confirmed):
+    """Record a user-confirmed internet offer separately from the order snapshot."""
+    return request("POST", "/runs/" + quote(run_id, safe="") + "/plan-replacement", {
+        "provider": provider, "provider_id": provider_id, "plan": plan,
+        "price": price, "confirmed": confirmed,
+    })
+
+
+def get_plan_replacement(run_id):
+    return request("GET", "/runs/" + quote(run_id, safe="") + "/plan-replacement")
+
+
+def record_provider_observation(run_id, *, case_id, expected_status):
+    return request("POST", "/runs/" + quote(run_id, safe="") + "/provider-observation", {
+        "case_id": case_id, "expected_status": expected_status,
+    })
 
 
 def cancel_correction(run_id, request_id):
@@ -145,3 +166,6 @@ def recover_run(run_id, *, outcome, worker_stopped):
         "/runs/" + quote(run_id, safe="") + "/recovery",
         {"outcome": outcome, "worker_stopped": worker_stopped},
     )
+
+def cancel_run(run_id, reason='operator'):
+    return request('POST', '/runs/' + quote(run_id, safe='') + '/cancel', {'reason': reason})

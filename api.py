@@ -1,6 +1,7 @@
 """Authenticated local API serving protected customer records."""
 
 from contextlib import asynccontextmanager
+import asyncio
 import os
 import re
 import secrets
@@ -23,7 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.requests import HTTPConnection
-from pydantic import BaseModel, Field, StrictBool
+from pydantic import BaseModel, Field, StrictBool, StrictStr
 
 import database as db
 import api_client
@@ -54,44 +55,15 @@ def is_local_worker_active(run_id):
 
 
 def _safe_worker_detail(error, payload=None, order=None):
-    detail = str(error) or type(error).__name__
-    values = set()
-    if isinstance(payload, dict):
-        values.update(v for v in payload.values() if isinstance(v, str) and v)
-
-    def collect_order_values(value):
-        if isinstance(value, dict):
-            for item in value.values():
-                collect_order_values(item)
-        elif isinstance(value, list):
-            for item in value:
-                collect_order_values(item)
-        elif isinstance(value, str) and len(value) >= 3:
-            values.add(value)
-
-    collect_order_values(order)
-    for value in sorted(values, key=len, reverse=True):
-        detail = detail.replace(value, "[redacted]")
-    detail = re.sub(r"(?<!\w)(?:\d[ -]?){9,19}(?!\w)", "[redacted-number]", detail)
-    detail = re.sub(r"\b\d{3,4}\b", "[redacted-number]", detail)
-    detail = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", "[redacted-date]", detail)
-    detail = re.sub(r"\b[0-9a-fA-F]{64}\b", "[redacted-token]", detail)
-    return detail[:1000]
+    # Browser and driver exceptions may embed entire DOM nodes or input values.
+    return type(error).__name__
 
 
 def authorize(
     request: HTTPConnection,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
 ):
-    supplied = (
-        credentials.credentials
-        if credentials is not None
-        else (
-            request.query_params.get("token", "")
-            if request.scope.get("type") == "websocket"
-            else ""
-        )
-    )
+    supplied = credentials.credentials if credentials else ''
     if not secrets.compare_digest(
         supplied.encode("utf-8"), request.app.state.api_token.encode("ascii")
     ):
@@ -109,7 +81,15 @@ async def lifespan(app):
         raise RuntimeError(
             "Database contains sensitive stored fields. Run scrub_sensitive_data.py before starting."
         ) from None
-    yield
+    from webhook_delivery import dispatch
+    stop = threading.Event()
+    dispatcher = threading.Thread(target=dispatch, args=(stop,), daemon=True)
+    dispatcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        dispatcher.join(timeout=1)
 
 
 app = FastAPI(
@@ -175,6 +155,21 @@ class StartRun(BaseModel):
     run_id: UUID
 
 
+class PlanReplacement(BaseModel):
+    provider: StrictStr = Field(min_length=1, max_length=100)
+    provider_id: StrictStr = Field(min_length=1, max_length=64)
+    plan: StrictStr = Field(min_length=1, max_length=160)
+    price: StrictStr = Field(min_length=1, max_length=24)
+    confirmed: StrictBool
+    model_config = {"extra": "forbid"}
+
+
+class ProviderObservation(BaseModel):
+    case_id: Literal["A3"]
+    expected_status: Literal["PASS", "FAIL"]
+    model_config = {"extra": "forbid"}
+
+
 class Progress(BaseModel):
     status: Literal["running", "installation_completed", "failed", "cancelled"]
     stage: str = Field(min_length=1, max_length=120)
@@ -192,6 +187,13 @@ class Progress(BaseModel):
 
 class JweSubmission(BaseModel):
     jwe: str = Field(min_length=1, max_length=MAX_JWE_BYTES)
+
+
+class OperatorResponse(BaseModel):
+    request_id: str = Field(pattern=r'^[0-9a-f]{32}$')
+    value: StrictStr = Field(max_length=1000)
+    confirmed: StrictBool
+    model_config = {'extra': 'forbid'}
 
 
 class RunRecovery(BaseModel):
@@ -250,6 +252,39 @@ def start(order_id: str, body: StartRun):
     return db.start_run(order_id, str(body.run_id))
 
 
+@app.post("/runs/{run_id}/plan-replacement", status_code=201)
+def record_plan_replacement(run_id: str, body: PlanReplacement):
+    if body.confirmed is not True:
+        raise HTTPException(422, "Operator confirmation is required.")
+    result = db.save_plan_replacement(run_id, body.model_dump(exclude={"confirmed"}))
+    run_event_hub.publish(run_id, {
+        "type": "provider_selection", "status": "confirmed",
+        "stage": "selecting internet offer", "selected": result["selected"],
+        "differences": result["differences"],
+    })
+    return result
+
+
+@app.get("/runs/{run_id}/plan-replacement")
+def get_plan_replacement(run_id: str):
+    return db.get_plan_replacement(run_id)
+
+
+@app.post("/runs/{run_id}/provider-observation", status_code=201)
+def record_provider_observation(run_id: str, body: ProviderObservation):
+    result = db.save_provider_observation(run_id, body.case_id, body.expected_status)
+    run_event_hub.publish(run_id, {
+        "type": "provider_expected_result", "stage": "provider availability",
+        **result,
+    })
+    return result
+
+
+@app.get("/runs/{run_id}/provider-observation")
+def get_provider_observation(run_id: str):
+    return db.get_provider_observation(run_id)
+
+
 def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id):
     """Track this in-process background worker and always release its lease."""
     stop = threading.Event()
@@ -280,35 +315,12 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
         from run_from_api import run_backend_workflow
 
         run_backend_workflow(run_id, order, payload, payment_required)
-        final = db.get_run(run_id)
-        from run_events import hub
-        from webhook_delivery import send_run_event
-
-        completion = db.get_order_confirmation(run_id)
-        kind = (
-            "run.completed"
-            if final["status"] == "installation_completed"
-            else "run.failed" if final["status"] == "failed" else None
-        )
-        if kind:
-            hub.publish(
-                run_id,
-                {"type": "status", "status": final["status"], "stage": final["stage"]},
-            )
-            threading.Thread(
-                target=send_run_event,
-                args=(
-                    kind,
-                    run_id,
-                    final["status"],
-                    completion.get("provider_order_id") if completion else None,
-                ),
-                daemon=True,
-            ).start()
     except BaseException as error:
         try:
             current = db.get_run(run_id)
-            if current.get("submission_state") in (
+            if isinstance(error, KeyboardInterrupt) or current.get('cancel_reason'):
+                db.request_cancel(run_id, 'interrupt', worker_stopped=True)
+            elif current.get("submission_state") in (
                 "attempting",
                 "placing",
                 "ambiguous",
@@ -352,6 +364,8 @@ def _run_sensitive_workflow(run_id, order, payload, payment_required, worker_id)
             _ACTIVE_WORKER_RUNS.discard(run_id)
         try:
             db.unregister_run_worker(run_id, worker_id)
+            if db.get_run(run_id).get("cancel_reason"):
+                db.request_cancel(run_id)
         except Exception as cleanup_error:
             print(
                 f"WORKER LEASE CLEANUP ERROR run_id={run_id} "
@@ -382,7 +396,7 @@ def submit_sensitive(
     worker_id = None
     try:
         order_id = current["order_id"]
-        order = db.get_order(order_id)["data"]
+        order = db.get_run_order(run_id)
         payload, payment_required = decrypt_sensitive_submission(
             body.jwe, order_id=order_id, run_id=run_id
         )
@@ -458,7 +472,7 @@ def run_screenshot(run_id: str, filename: str):
     from run_events import hub
 
     confirmation = db.get_order_confirmation(run_id)
-    if not hub.owns_screenshot(run_id, filename) and not confirmation:
+    if not hub.owns_screenshot(run_id, filename) and not (confirmation and Path(confirmation["screenshot_path"]).name == filename):
         raise HTTPException(404, "Screenshot not found.")
     root = Path(__file__).resolve().parent / "reports"
     candidate = (root / filename).resolve()
@@ -469,6 +483,42 @@ def run_screenshot(run_id: str, filename: str):
     return FileResponse(
         candidate, media_type="image/png", headers={"Cache-Control": "no-store"}
     )
+
+
+@app.get('/runs/{run_id}/intervention')
+def intervention(run_id: str):
+    import recovery_store
+    db.get_run(run_id)
+    return recovery_store.get(run_id)
+
+
+@app.get('/runs/{run_id}/corrections')
+def corrections(run_id: str):
+    import recovery_store
+    return recovery_store.history(run_id)
+
+
+@app.post('/runs/{run_id}/correction')
+def correct(run_id: str, body: OperatorResponse):
+    import recovery_store
+    row = recovery_store.get(run_id, body.request_id)
+    if row is None:
+        raise HTTPException(404, 'Operator request not found.')
+    if row['field']:
+        from error_recovery import validate
+        try:
+            validate(row['field'], body.value)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from None
+    recovery_store.respond(run_id, body.request_id, body.value, confirmed=body.confirmed)
+    return {'confirmed': True}
+
+
+@app.post('/runs/{run_id}/correction/{request_id}/cancel')
+def cancel_intervention(run_id: str, request_id: str):
+    import recovery_store
+    recovery_store.respond(run_id, request_id, cancel=True)
+    return db.request_cancel(run_id)
 
 
 @app.post("/runs/{run_id}/recovery")
@@ -485,6 +535,8 @@ def recover_run(run_id: str, body: RunRecovery):
 def progress(run_id: str, body: Progress):
     if body.stage not in SAFE_STAGES:
         raise HTTPException(422, "Use a predefined workflow stage.")
+    if body.status == 'cancelled':
+        return db.request_cancel(run_id)
     result = db.update_run(run_id, body.status, body.stage, body.error_code)
     run_event_hub.publish(
         run_id, {"type": "status", "status": result["status"], "stage": result["stage"]}
@@ -492,29 +544,40 @@ def progress(run_id: str, body: Progress):
     return result
 
 
-@app.websocket("/ws/runs/{run_id}")
-async def run_events(websocket: WebSocket, run_id: str, token: str = ""):
-    supplied = websocket.headers.get("authorization", "")
-    if supplied.lower().startswith("bearer "):
-        token = supplied[7:].strip()
+class CancelRun(BaseModel):
+    reason: Literal['operator', 'stop', 'cancel', 'interrupt', 'input_closed'] = 'operator'
+    model_config = {'extra': 'forbid'}
+
+
+@app.post('/runs/{run_id}/cancel')
+def cancel_run(run_id: str, body: CancelRun = CancelRun()):
+    return db.request_cancel(run_id, body.reason)
+
+
+@app.websocket('/ws/runs/{run_id}')
+async def run_events(websocket: WebSocket, run_id: str, after: int = Query(0, ge=0)):
+    import run_journal as journal
     try:
-        current = db.get_run(run_id)
+        snapshot = await asyncio.to_thread(journal.current, run_id)
     except db.Missing:
         await websocket.close(code=4404)
         return
     await websocket.accept()
-    queue = __import__("asyncio").Queue(maxsize=100)
-    import asyncio
-
-    loop = asyncio.get_running_loop()
-    run_event_hub.subscribe(run_id, loop, queue)
+    disconnected = asyncio.create_task(websocket.receive())
     try:
-        await websocket.send_json(
-            {"type": "snapshot", "status": current["status"], "stage": current["stage"]}
-        )
+        await websocket.send_json(snapshot)
         while True:
-            await websocket.send_json(await queue.get())
-    except WebSocketDisconnect:
+            if disconnected.done():
+                if disconnected.result()['type'] == 'websocket.disconnect':
+                    return
+                disconnected = asyncio.create_task(websocket.receive())
+            events = await asyncio.to_thread(journal.history, run_id, after)
+            for event in events:
+                await websocket.send_json(event)
+                after = event['id']
+            if not events:
+                await asyncio.wait({disconnected}, timeout=.25)
+    except (WebSocketDisconnect, OSError):
         pass
     finally:
-        run_event_hub.unsubscribe(run_id, loop, queue)
+        disconnected.cancel()
